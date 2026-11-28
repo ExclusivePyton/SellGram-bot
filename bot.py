@@ -23,7 +23,6 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-# Вставь токен от @BotFather в NyxGram
 BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"
 
 # Твои user_id в NyxGram (можно несколько)
@@ -121,6 +120,7 @@ def admin_menu() -> InlineKeyboardMarkup:
     b.row(InlineKeyboardButton(text="📈 Изменить курс", callback_data="admin_rate"))
     b.row(InlineKeyboardButton(text="📦 Управление пакетами", callback_data="admin_packages"))
     b.row(InlineKeyboardButton(text="🔻 Мин. сумма продажи", callback_data="admin_min_sell"))
+    b.row(InlineKeyboardButton(text="⭐ Баланс бота", callback_data="admin_balance"))
     b.row(InlineKeyboardButton(text="🔄 Обновить конфиг", callback_data="admin_reload"))
     b.row(InlineKeyboardButton(text="« Выход", callback_data="back_main"))
     return b.as_markup()
@@ -138,6 +138,10 @@ def packages_admin_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     text = (
@@ -146,6 +150,64 @@ async def cmd_start(message: Message):
         "Выберите действие:"
     )
     await message.answer(text, reply_markup=main_menu())
+
+
+@router.message(Command("myid"))
+async def cmd_myid(message: Message):
+    await message.answer(
+        f"Твой ID в NyxGram:\n<code>{message.from_user.id}</code>\n\n"
+        f"Скопируй это число и вставь в ADMIN_IDS в файле bot.py"
+    )
+
+
+@router.message(Command("admin"))
+async def admin_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа. Сначала узнай свой ID командой /myid")
+        return
+    await message.answer(
+        f"<b>🛠 Админ-панель</b>\n\n"
+        f"Текущий курс: <b>1 Gram = {get_stars_per_gram()} ⭐</b>\n"
+        f"Мин. продажа: {get_min_sell()} Gram\n"
+        f"Пакетов: {len(get_packages())}",
+        reply_markup=admin_menu()
+    )
+
+
+@router.message(Command("balance"))
+async def cmd_balance(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        balance = await bot.get_my_star_balance()
+        amount = balance.amount
+        nano = getattr(balance, "nanostar_amount", 0)
+        await message.answer(
+            f"<b>⭐ Баланс бота</b>\n\n"
+            f"Звёзды: <b>{amount}</b>\n"
+            f"Nanostar: {nano}"
+        )
+    except Exception as e:
+        await message.answer(f"Ошибка получения баланса:\n<code>{e}</code>")
+
+
+@router.message(Command("transactions"))
+async def cmd_transactions(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        result = await bot.get_star_transactions(limit=15)
+        if not result.transactions:
+            await message.answer("Транзакций пока нет.")
+            return
+        text = "<b>Последние транзакции:</b>\n\n"
+        for t in result.transactions:
+            amount = t.amount
+            date = getattr(t, "date", "—")
+            text += f"• <b>{amount} ⭐</b> | {date}\n"
+        await message.answer(text)
+    except Exception as e:
+        await message.answer(f"Ошибка:\n<code>{e}</code>")
 
 
 @router.callback_query(F.data == "back_main")
@@ -331,23 +393,6 @@ async def process_sell_tx(message: Message, state: FSMContext):
             pass
 
 
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
-
-
-@router.message(Command("admin"))
-async def admin_cmd(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    await message.answer(
-        f"<b>🛠 Админ-панель</b>\n\n"
-        f"Текущий курс: <b>1 Gram = {get_stars_per_gram()} ⭐</b>\n"
-        f"Мин. продажа: {get_min_sell()} Gram\n"
-        f"Пакетов: {len(get_packages())}",
-        reply_markup=admin_menu()
-    )
-
-
 @router.callback_query(F.data == "admin_panel")
 async def admin_panel(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -509,6 +554,24 @@ async def add_package_stars(message: Message, state: FSMContext):
         f"✅ Пакет добавлен:\n<code>{key}</code> → {gram} Gram за {stars} ⭐",
         reply_markup=admin_menu()
     )
+
+
+@router.callback_query(F.data == "admin_balance")
+async def admin_balance_btn(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        balance = await bot.get_my_star_balance()
+        amount = balance.amount
+        nano = getattr(balance, "nanostar_amount", 0)
+        await callback.message.answer(
+            f"<b>⭐ Баланс бота</b>\n\n"
+            f"Звёзды: <b>{amount}</b>\n"
+            f"Nanostar: {nano}"
+        )
+    except Exception as e:
+        await callback.message.answer(f"Ошибка: <code>{e}</code>")
+    await callback.answer()
 
 
 @router.callback_query(F.data == "admin_reload")
