@@ -26,7 +26,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"
 
 # Твои user_id в NyxGram (можно несколько)
-ADMIN_IDS = [8725983312]
+ADMIN_IDS = [1780244725]
 
 CONFIG_FILE = Path("config.json")
 
