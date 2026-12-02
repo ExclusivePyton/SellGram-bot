@@ -26,12 +26,14 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-BOT_TOKEN = "1780245329:C22BfCkKnn6XfytVrEIxU0QUjE_0bObg84y"
-ADMIN_IDS = [1780244725]          # свой NyxGram ID
-ADMIN_USERNAME = "IMPERATOR"     # куда слать Gram при продаже
+BOT_TOKEN = "1780245329:C22BfCkKnn6XfytVrEIxU0QUjE_0bObg84y"          # <-- вставь настоящий токен
+ADMIN_IDS = [1780244725]                   # <-- свой ID из /myid
+ADMIN_USERNAME = "IMPERATOR"
 # =======================================================
 
-logging.basicConfig(level=logging.WARNING)
+# Показываем важные сообщения в консоль
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+logger = logging.getLogger("bot")
 
 DATA_FILE = Path("data.json")
 
@@ -50,7 +52,10 @@ DEFAULT_DATA = {
     "waiting_review": {}
 }
 
-session = AiohttpSession(api=TelegramAPIServer.from_base("https://nyxgram.new.tg"))
+# NyxGram API
+API_SERVER = TelegramAPIServer.from_base("https://nyxgram.new.tg")
+session = AiohttpSession(api=API_SERVER)
+
 bot = Bot(
     token=BOT_TOKEN,
     session=session,
@@ -84,7 +89,6 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 
-# Фильтр: только те, кто сейчас должен оставить отзыв
 class InReview(Filter):
     async def __call__(self, message: Message) -> bool:
         return str(message.from_user.id) in data.get("waiting_review", {})
@@ -155,7 +159,7 @@ class AdminFSM(StatesGroup):
     pack_stars = State()
 
 
-# ====================== ОСНОВНЫЕ ======================
+# ====================== ХЕНДЛЕРЫ ======================
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
@@ -202,8 +206,7 @@ async def back_main(message: Message, state: FSMContext):
     await message.answer("Главное меню:", reply_markup=main_kb(message.from_user.id))
 
 
-# ====================== ПОКУПКА ======================
-
+# ---------- Покупка ----------
 @router.message(F.text == "🛒 Купить Gram")
 async def buy_start(message: Message, state: FSMContext):
     await state.clear()
@@ -339,8 +342,7 @@ async def buy_wallet(message: Message, state: FSMContext):
     await message.answer("✅ Заявка создана. Ожидайте выдачи Gram.", reply_markup=main_kb(user.id))
 
 
-# ====================== ПРОДАЖА ======================
-
+# ---------- Продажа ----------
 @router.message(F.text == "💰 Продать Gram")
 async def sell_start(message: Message, state: FSMContext):
     await state.clear()
@@ -423,8 +425,7 @@ async def sell_proof(message: Message, state: FSMContext):
     await message.answer("✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
 
 
-# ====================== ПРИНЯТЬ / ОТКЛОНИТЬ ======================
-
+# ---------- Принять / Отклонить ----------
 @router.callback_query(F.data.startswith("acc_"))
 async def accept_app(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -480,8 +481,7 @@ async def reject_app(callback: CallbackQuery):
     await callback.answer("Отклонено")
 
 
-# ====================== ОТЗЫВЫ (только для ожидающих) ======================
-
+# ---------- Отзывы ----------
 @router.message(InReview(), F.text)
 async def review_text(message: Message, state: FSMContext):
     text = (message.text or "").strip()
@@ -526,8 +526,7 @@ async def cancel_cb(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# ====================== АДМИН-ПАНЕЛЬ ======================
-
+# ---------- Админ ----------
 @router.message(F.text == "🛠 Админ")
 async def admin_menu(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -617,15 +616,13 @@ async def admin_myid(message: Message):
     await message.answer(f"Твой ID:\n<code>{message.from_user.id}</code>")
 
 
-# ---------- Управление пакетами ----------
-
 @router.message(F.text == "📦 Пакеты")
 async def admin_packages(message: Message):
     if not is_admin(message.from_user.id):
         return
     await message.answer(
         "<b>📦 Управление пакетами</b>\n"
-        "Нажмите на пакет, чтобы удалить, или добавьте новый:",
+        "Нажмите на пакет чтобы удалить, или добавьте новый:",
         reply_markup=packages_admin_kb()
     )
 
@@ -716,8 +713,26 @@ async def admin_back_cb(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# ====================== ЗАПУСК ======================
+
 async def main():
-    await dp.start_polling(bot, drop_pending_updates=True)
+    print("=" * 50)
+    print("NyxGram Exchange Bot starting...")
+    print(f"API: https://nyxgram.new.tg")
+    print("=" * 50)
+
+    try:
+        # Важно: удаляем webhook, иначе polling не работает
+        await bot.delete_webhook(drop_pending_updates=True)
+        print("Webhook удалён, запускаем polling...")
+    except Exception as e:
+        print(f"Предупреждение при удалении webhook: {e}")
+
+    me = await bot.get_me()
+    print(f"Бот запущен: @{me.username} (id={me.id})")
+    print("Ожидаем сообщения...")
+
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
