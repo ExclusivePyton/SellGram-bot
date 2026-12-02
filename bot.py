@@ -26,7 +26,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-BOT_TOKEN = "1780245329:C22BfCkKnn6XfytVrEIxU0QUjE_0bObg84y"          # <-- вставь настоящий токен
+BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"          # <-- вставь настоящий токен
 ADMIN_IDS = [1780244725]                   # <-- свой ID из /myid
 ADMIN_USERNAME = "IMPERATOR"
 # =======================================================
