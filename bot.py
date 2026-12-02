@@ -7,10 +7,11 @@ from decimal import Decimal
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, Filter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -25,8 +26,8 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"
-ADMIN_IDS = [1780244725]          # свой NyxGram ID (узнай через /myid)
+BOT_TOKEN = "СЮДА_ВСТАВЬ_ТОКЕН"
+ADMIN_IDS = [123456789]          # свой NyxGram ID
 ADMIN_USERNAME = "IMPERATOR"     # куда слать Gram при продаже
 # =======================================================
 
@@ -50,7 +51,11 @@ DEFAULT_DATA = {
 }
 
 session = AiohttpSession(api=TelegramAPIServer.from_base("https://nyxgram.new.tg"))
-bot = Bot(token=BOT_TOKEN, session=session, parse_mode=ParseMode.HTML)
+bot = Bot(
+    token=BOT_TOKEN,
+    session=session,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
@@ -79,12 +84,26 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 
+# Фильтр: только те, кто сейчас должен оставить отзыв
+class InReview(Filter):
+    async def __call__(self, message: Message) -> bool:
+        return str(message.from_user.id) in data.get("waiting_review", {})
+
+
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="🛒 Купить Gram"), KeyboardButton(text="💰 Продать Gram"))
     b.row(KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="📊 Курс"))
     if is_admin(uid):
         b.row(KeyboardButton(text="🛠 Админ"))
+    return b.as_markup(resize_keyboard=True)
+
+
+def admin_kb() -> ReplyKeyboardMarkup:
+    b = ReplyKeyboardBuilder()
+    b.row(KeyboardButton(text="⭐ Баланс"), KeyboardButton(text="📥 Заявки"))
+    b.row(KeyboardButton(text="💱 Сменить курс"), KeyboardButton(text="📦 Пакеты"))
+    b.row(KeyboardButton(text="🆔 Мой ID"), KeyboardButton(text="« Назад"))
     return b.as_markup(resize_keyboard=True)
 
 
@@ -96,6 +115,18 @@ def packages_kb():
             callback_data=f"pkg_{key}"
         ))
     b.row(InlineKeyboardButton(text="« Отмена", callback_data="cancel"))
+    return b.as_markup()
+
+
+def packages_admin_kb():
+    b = InlineKeyboardBuilder()
+    for key, p in data["packages"].items():
+        b.row(InlineKeyboardButton(
+            text=f"❌ {key}: {p['gram']}g / {p['stars']}⭐",
+            callback_data=f"delpack_{key}"
+        ))
+    b.row(InlineKeyboardButton(text="➕ Добавить пакет", callback_data="addpack"))
+    b.row(InlineKeyboardButton(text="« Назад", callback_data="admin_back"))
     return b.as_markup()
 
 
@@ -117,9 +148,14 @@ class SellFSM(StatesGroup):
     proof = State()
 
 
-class ReviewFSM(StatesGroup):
-    text = State()
+class AdminFSM(StatesGroup):
+    rate = State()
+    pack_key = State()
+    pack_gram = State()
+    pack_stars = State()
 
+
+# ====================== ОСНОВНЫЕ ======================
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
@@ -160,6 +196,14 @@ async def show_reviews(message: Message):
     await message.answer(text)
 
 
+@router.message(F.text == "« Назад")
+async def back_main(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Главное меню:", reply_markup=main_kb(message.from_user.id))
+
+
+# ====================== ПОКУПКА ======================
+
 @router.message(F.text == "🛒 Купить Gram")
 async def buy_start(message: Message, state: FSMContext):
     await state.clear()
@@ -195,7 +239,6 @@ async def buy_qty(message: Message, state: FSMContext):
     d = await state.get_data()
     total_stars = d["price"] * qty
     total_gram = str(Decimal(d["gram"]) * qty)
-
     await state.update_data(qty=qty, total_stars=total_stars, total_gram=total_gram)
 
     prices = [LabeledPrice(label=f"{total_gram} Gram", amount=total_stars)]
@@ -296,6 +339,8 @@ async def buy_wallet(message: Message, state: FSMContext):
     await message.answer("✅ Заявка создана. Ожидайте выдачи Gram.", reply_markup=main_kb(user.id))
 
 
+# ====================== ПРОДАЖА ======================
+
 @router.message(F.text == "💰 Продать Gram")
 async def sell_start(message: Message, state: FSMContext):
     await state.clear()
@@ -378,6 +423,8 @@ async def sell_proof(message: Message, state: FSMContext):
     await message.answer("✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
 
 
+# ====================== ПРИНЯТЬ / ОТКЛОНИТЬ ======================
+
 @router.callback_query(F.data.startswith("acc_"))
 async def accept_app(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -401,7 +448,10 @@ async def accept_app(callback: CallbackQuery):
     except Exception:
         pass
 
-    await callback.message.edit_text(callback.message.html_text + "\n\n✅ <b>ПРИНЯТО</b>")
+    try:
+        await callback.message.edit_text(callback.message.html_text + "\n\n✅ <b>ПРИНЯТО</b>")
+    except Exception:
+        pass
     await callback.answer("Принято")
 
 
@@ -423,25 +473,27 @@ async def reject_app(callback: CallbackQuery):
     except Exception:
         pass
 
-    await callback.message.edit_text(callback.message.html_text + "\n\n❌ <b>ОТКЛОНЕНО</b>")
+    try:
+        await callback.message.edit_text(callback.message.html_text + "\n\n❌ <b>ОТКЛОНЕНО</b>")
+    except Exception:
+        pass
     await callback.answer("Отклонено")
 
 
-@router.message(F.text & ~F.text.startswith("/"))
-async def maybe_review(message: Message, state: FSMContext):
-    waiting = data.get("waiting_review", {})
-    uid = str(message.from_user.id)
-    if uid not in waiting:
-        return
+# ====================== ОТЗЫВЫ (только для ожидающих) ======================
 
+@router.message(InReview(), F.text)
+async def review_text(message: Message, state: FSMContext):
     text = (message.text or "").strip()
     if len(text) < 3:
         await message.answer("Напишите чуть подробнее:")
         return
 
+    uid = str(message.from_user.id)
     await state.update_data(review_text=text)
-    del data["waiting_review"][uid]
-    save(data)
+    if uid in data.get("waiting_review", {}):
+        del data["waiting_review"][uid]
+        save(data)
 
     await message.answer("Спасибо! Оцените от 1 до 5 звёзд:", reply_markup=stars_kb())
 
@@ -474,24 +526,41 @@ async def cancel_cb(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# ====================== АДМИН-ПАНЕЛЬ ======================
+
 @router.message(F.text == "🛠 Админ")
-async def admin_menu(message: Message):
+async def admin_menu(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
+    await state.clear()
     pending = sum(1 for a in data["apps"] if a["status"] == "pending")
     await message.answer(
-        f"<b>🛠 Админ</b>\n"
+        f"<b>🛠 Админ-панель</b>\n"
         f"Курс: {data['stars_per_gram']} ⭐\n"
-        f"Ожидают: <b>{pending}</b>\n\n"
-        "/balance — баланс звёзд\n"
-        "/pending — заявки\n"
-        "/setrate 16.5 — сменить курс\n"
-        "/myid — твой ID"
+        f"Ожидают заявок: <b>{pending}</b>\n"
+        f"Пакетов: {len(data['packages'])}",
+        reply_markup=admin_kb()
     )
 
 
-@router.message(Command("pending"))
-async def cmd_pending(message: Message):
+@router.message(F.text == "⭐ Баланс")
+async def admin_balance(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        from aiogram.methods.base import TelegramMethod
+        class GetMyStarBalance(TelegramMethod[dict]):
+            __api_method__ = "getMyStarBalance"
+            __returning__ = dict
+        result = await bot(GetMyStarBalance())
+        amount = result.get("amount") or (result.get("result") or {}).get("amount") or "?"
+        await message.answer(f"⭐ Баланс бота: <b>{amount}</b>")
+    except Exception as e:
+        await message.answer(f"Ошибка баланса:\n<code>{e}</code>")
+
+
+@router.message(F.text == "📥 Заявки")
+async def admin_pending(message: Message):
     if not is_admin(message.from_user.id):
         return
     pending = [a for a in data["apps"] if a["status"] == "pending"]
@@ -514,39 +583,137 @@ async def cmd_pending(message: Message):
         )
 
 
-@router.message(Command("balance"))
-async def cmd_balance(message: Message):
+@router.message(F.text == "💱 Сменить курс")
+async def admin_rate_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminFSM.rate)
+    await message.answer(
+        f"Текущий курс: <b>{data['stars_per_gram']}</b>\n\n"
+        "Введите новый курс (например 16.2):"
+    )
+
+
+@router.message(AdminFSM.rate)
+async def admin_rate_set(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     try:
-        from aiogram.methods.base import TelegramMethod
-        class GetMyStarBalance(TelegramMethod[dict]):
-            __api_method__ = "getMyStarBalance"
-            __returning__ = dict
-        result = await bot(GetMyStarBalance())
-        amount = result.get("amount") or (result.get("result") or {}).get("amount") or "?"
-        await message.answer(f"⭐ Баланс бота: <b>{amount}</b>")
-    except Exception as e:
-        await message.answer(f"Ошибка баланса:\n<code>{e}</code>")
-
-
-@router.message(Command("setrate"))
-async def cmd_setrate(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer("Пример: /setrate 16.2")
-        return
-    try:
-        rate = Decimal(parts[1].replace(",", "."))
+        rate = Decimal(message.text.replace(",", ".").strip())
         if rate <= 0:
             raise ValueError
         data["stars_per_gram"] = str(rate)
         save(data)
-        await message.answer(f"✅ Курс: 1 Gram = <b>{rate}</b> ⭐")
+        await state.clear()
+        await message.answer(f"✅ Курс: 1 Gram = <b>{rate}</b> ⭐", reply_markup=admin_kb())
     except Exception:
-        await message.answer("Неверное число")
+        await message.answer("Неверное число. Попробуйте ещё раз:")
+
+
+@router.message(F.text == "🆔 Мой ID")
+async def admin_myid(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(f"Твой ID:\n<code>{message.from_user.id}</code>")
+
+
+# ---------- Управление пакетами ----------
+
+@router.message(F.text == "📦 Пакеты")
+async def admin_packages(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "<b>📦 Управление пакетами</b>\n"
+        "Нажмите на пакет, чтобы удалить, или добавьте новый:",
+        reply_markup=packages_admin_kb()
+    )
+
+
+@router.callback_query(F.data.startswith("delpack_"))
+async def del_package(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    key = callback.data[8:]
+    if key in data["packages"]:
+        del data["packages"][key]
+        save(data)
+        await callback.answer("Удалено")
+    await callback.message.edit_text(
+        "<b>📦 Управление пакетами</b>",
+        reply_markup=packages_admin_kb()
+    )
+
+
+@router.callback_query(F.data == "addpack")
+async def add_pack_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminFSM.pack_key)
+    await callback.message.edit_text(
+        "Введите ключ пакета (латиницей, например <code>buy_25</code>):"
+    )
+    await callback.answer()
+
+
+@router.message(AdminFSM.pack_key)
+async def add_pack_key(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    key = message.text.strip().lower().replace(" ", "_")
+    if not key.startswith("buy_"):
+        key = "buy_" + key
+    await state.update_data(new_key=key)
+    await state.set_state(AdminFSM.pack_gram)
+    await message.answer("Сколько Gram в пакете? (например 25):")
+
+
+@router.message(AdminFSM.pack_gram)
+async def add_pack_gram(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        gram = Decimal(message.text.replace(",", ".").strip())
+        if gram <= 0:
+            raise ValueError
+    except Exception:
+        await message.answer("Введите положительное число:")
+        return
+    await state.update_data(new_gram=str(gram))
+    await state.set_state(AdminFSM.pack_stars)
+    await message.answer("Сколько звёзд стоит пакет? (целое число):")
+
+
+@router.message(AdminFSM.pack_stars)
+async def add_pack_stars(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        stars = int(message.text.strip())
+        if stars <= 0:
+            raise ValueError
+    except Exception:
+        await message.answer("Введите целое положительное число:")
+        return
+
+    d = await state.get_data()
+    key = d["new_key"]
+    gram = d["new_gram"]
+    data["packages"][key] = {"gram": gram, "stars": stars}
+    save(data)
+    await state.clear()
+
+    await message.answer(
+        f"✅ Пакет добавлен:\n<code>{key}</code> → {gram} Gram за {stars} ⭐",
+        reply_markup=admin_kb()
+    )
+
+
+@router.callback_query(F.data == "admin_back")
+async def admin_back_cb(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("Админ-панель")
+    await callback.answer()
 
 
 async def main():
