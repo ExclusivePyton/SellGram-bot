@@ -8,14 +8,15 @@ import re
 import time
 import uuid
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, Filter, StateFilter, or_f
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -39,6 +40,12 @@ ADMIN_USERNAME = "IMPERATOR"
 SUPPORT_USERNAME = "IMPERATOR"
 
 MAX_SELL_GRAM = Decimal("1000000")   # защита от абсурдных чисел
+
+# Обязательная подписка. Бот должен быть АДМИНИСТРАТОРОМ этого канала,
+# иначе он не сможет проверять подписчиков.
+SUB_REQUIRED = True
+REQUIRED_CHANNEL = "@ExclusiveGroup"
+SUB_CACHE_TTL = 120   # сек: сколько помнить, что человек подписан
 ADMIN_REVIEWS_PER_PAGE = 6
 # =======================================================
 
@@ -62,6 +69,9 @@ DEFAULT_DATA = {
     "reviews": [],
     "waiting_review": {},   # user_id -> app_id
     "waiting_wallet": {},   # user_id -> {gram, stars} (оплатил, ждём кошелёк)
+    "bank_gram": "0",       # сколько Gram доступно для ПОКУПКИ клиентами
+    "bank_stars": 0,        # сколько звёзд доступно для ВЫПЛАТ за продажу
+    "users": {},            # все, кто писал боту (для рассылки)
     "pending_buys": {},     # payload -> {user_id, gram, stars, ...}
 }
 
@@ -129,6 +139,27 @@ def _migrate_reviews():
 _migrate_reviews()
 
 
+def _migrate_users():
+    """Добавляем в базу рассылки тех, кто уже есть в заявках и отзывах."""
+    users = data.setdefault("users", {})
+    changed = False
+    for src in (data.get("apps", []), data.get("reviews", [])):
+        for x in src:
+            uid = x.get("user_id")
+            if uid and str(uid) not in users:
+                users[str(uid)] = {
+                    "name": x.get("name", ""),
+                    "username": x.get("username", ""),
+                    "joined": x.get("date", ""),
+                }
+                changed = True
+    if changed:
+        save(data)
+
+
+_migrate_users()
+
+
 def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
@@ -136,6 +167,52 @@ def is_admin(uid: int) -> bool:
 def esc(v) -> str:
     """Экранирование пользовательского текста для HTML parse mode."""
     return html.escape(str(v if v is not None else ""))
+
+
+def bank_gram() -> Decimal:
+    try:
+        return max(Decimal(str(data.get("bank_gram", "0"))), Decimal(0))
+    except Exception:
+        return Decimal(0)
+
+
+def bank_stars() -> int:
+    try:
+        return max(int(data.get("bank_stars", 0)), 0)
+    except Exception:
+        return 0
+
+
+def fmt_gram(x) -> str:
+    x = Decimal(str(x))
+    return format(x.normalize(), "f") if x != 0 else "0"
+
+
+def max_sell_gram() -> Decimal:
+    """Максимум Gram, который можно принять сейчас (по звёздам в банке)."""
+    try:
+        rate = Decimal(str(data["stars_per_gram"]))
+        if rate <= 0:
+            return Decimal(0)
+        return (Decimal(bank_stars()) / rate).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    except Exception:
+        return Decimal(0)
+
+
+def register_user(user):
+    uid = str(user.id)
+    users = data.setdefault("users", {})
+    u = users.get(uid)
+    if u is None:
+        users[uid] = {
+            "name": user.full_name,
+            "username": user.username or "",
+            "joined": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        }
+        save(data)
+    elif u.get("blocked"):
+        u["blocked"] = False
+        save(data)
 
 
 def short(text: str, limit: int) -> str:
@@ -167,6 +244,95 @@ class InWallet(Filter):
         return bool(message.from_user) and str(message.from_user.id) in data.get("waiting_wallet", {})
 
 
+# ====================== ОБЯЗАТЕЛЬНАЯ ПОДПИСКА ======================
+
+_sub_cache: dict = {}
+_sub_error_reported = False
+
+
+async def is_subscribed(uid: int):
+    """True / False, либо None — если проверить не удалось (ошибка API)."""
+    global _sub_error_reported
+    if is_admin(uid):
+        return True
+    if _sub_cache.get(uid, 0) > time.time():
+        return True
+    try:
+        m = await bot.get_chat_member(REQUIRED_CHANNEL, uid)
+    except Exception as e:
+        logger.error("Не удалось проверить подписку %s на %s: %s", uid, REQUIRED_CHANNEL, e)
+        if not _sub_error_reported:
+            _sub_error_reported = True
+            for aid in ADMIN_IDS:
+                try:
+                    await bot.send_message(
+                        aid,
+                        f"⚠️ <b>Не удалось проверить подписку</b> на {esc(REQUIRED_CHANNEL)}.\n"
+                        "Убедитесь, что бот добавлен в канал как администратор.\n"
+                        f"<code>{esc(e)}</code>\n\n"
+                        "Пока проблема не решена, бот пропускает всех без проверки."
+                    )
+                except Exception:
+                    pass
+        return None
+    status = str(getattr(m.status, "value", m.status))
+    ok = status in ("creator", "administrator", "member") or (
+        status == "restricted" and bool(getattr(m, "is_member", False))
+    )
+    if ok:
+        _sub_cache[uid] = time.time() + SUB_CACHE_TTL
+    return ok
+
+
+def sub_prompt():
+    text = (
+        f"🔒 <b>Доступ ограничен</b>\n{LINE}\n"
+        "Для использования бота необходимо подписаться на наш канал:\n\n"
+        f"📢 <b>{esc(REQUIRED_CHANNEL)}</b>\n\n"
+        "После подписки нажмите «✅ Проверить подписку»."
+    )
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub"))
+    return text, b.as_markup()
+
+
+class SubscriptionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, ctx):
+        user = ctx.get("event_from_user")
+        if user is None or user.is_bot:
+            return await handler(event, ctx)
+
+        register_user(user)
+
+        if not SUB_REQUIRED or is_admin(user.id):
+            return await handler(event, ctx)
+        # оплату обрабатываем всегда, чтобы не потерять платёж
+        if isinstance(event, Message) and event.successful_payment:
+            return await handler(event, ctx)
+        if isinstance(event, CallbackQuery) and event.data == "check_sub":
+            return await handler(event, ctx)
+
+        status = await is_subscribed(user.id)
+        if status is not False:   # True или None (ошибка проверки)
+            return await handler(event, ctx)
+
+        text, kb = sub_prompt()
+        if isinstance(event, CallbackQuery):
+            try:
+                await event.answer("Сначала подпишитесь на канал", show_alert=True)
+                if event.message:
+                    await event.message.answer(text, reply_markup=kb)
+            except Exception:
+                pass
+        else:
+            await event.answer(text, reply_markup=kb)
+        return None
+
+
+router.message.outer_middleware(SubscriptionMiddleware())
+router.callback_query.outer_middleware(SubscriptionMiddleware())
+
+
 # ====================== КЛАВИАТУРЫ ======================
 
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
@@ -182,7 +348,8 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
 def admin_kb() -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="⭐ Баланс"), KeyboardButton(text="📥 Заявки"))
-    b.row(KeyboardButton(text="💱 Сменить курс"), KeyboardButton(text="📦 Пакеты"))
+    b.row(KeyboardButton(text="🏦 Банк"), KeyboardButton(text="💱 Сменить курс"))
+    b.row(KeyboardButton(text="📦 Пакеты"), KeyboardButton(text="📢 Рассылка"))
     b.row(KeyboardButton(text="🗑 Удалить отзывы"), KeyboardButton(text="🆔 Мой ID"))
     b.row(KeyboardButton(text="« Назад"))
     return b.as_markup(resize_keyboard=True)
@@ -190,11 +357,14 @@ def admin_kb() -> ReplyKeyboardMarkup:
 
 def packages_kb():
     b = InlineKeyboardBuilder()
+    bg = bank_gram()
     for key, p in data["packages"].items():
-        b.row(InlineKeyboardButton(
-            text=f"{p['gram']} Gram — {p['stars']} ⭐",
-            callback_data=f"pkg_{key}"
-        ))
+        try:
+            available = Decimal(str(p["gram"])) <= bg
+        except Exception:
+            available = False
+        label = f"{p['gram']} Gram — {p['stars']} ⭐" if available else f"🔒 {p['gram']} Gram — нет в наличии"
+        b.row(InlineKeyboardButton(text=label, callback_data=f"pkg_{key}"))
     b.row(InlineKeyboardButton(text="« Отмена", callback_data="cancel"))
     return b.as_markup()
 
@@ -244,6 +414,9 @@ class AdminFSM(StatesGroup):
     pack_key = State()
     pack_gram = State()
     pack_stars = State()
+    bank_gram = State()
+    bank_stars = State()
+    broadcast = State()
 
 
 class ReviewEditFSM(StatesGroup):
@@ -378,8 +551,17 @@ async def buy_start(message: Message, state: FSMContext):
     if not data["packages"]:
         await message.answer("Пакетов пока нет.")
         return
+    bg = bank_gram()
+    if bg <= 0:
+        await message.answer(
+            f"🛒 <b>Покупка Gram</b>\n{LINE}\n"
+            "⏳ В данный момент Gram временно нет в наличии.\n"
+            "Пожалуйста, обратитесь позже."
+        )
+        return
     await message.answer(
         f"🛒 <b>Покупка Gram</b>\n{LINE}\n"
+        f"📦 В наличии: <b>{fmt_gram(bg)} Gram</b>\n\n"
         "Выберите подходящий пакет.\n"
         "Оплата производится в Telegram Stars ⭐",
         reply_markup=packages_kb()
@@ -403,6 +585,15 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
     gram = str(pkg["gram"])
     stars = int(pkg["stars"])
     uid = callback.from_user.id
+
+    if Decimal(gram) > bank_gram():
+        left = fmt_gram(bank_gram())
+        await callback.answer(
+            f"В наличии только {left} Gram. Выберите пакет поменьше." if bank_gram() > 0
+            else "Gram временно нет в наличии.",
+            show_alert=True
+        )
+        return
 
     # у каждого счёта свой payload — несколько счетов не перезаписывают друг друга
     payload = "p_" + uuid.uuid4().hex[:16]
@@ -448,9 +639,18 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
 async def pre_checkout(q: PreCheckoutQuery):
     p = q.invoice_payload or ""
     # "buy_..." — старый формат payload (счета, выставленные до обновления)
-    if p.startswith("p_") and p not in data.get("pending_buys", {}):
-        await q.answer(ok=False, error_message="Счёт устарел. Выберите пакет заново.")
-        return
+    if p.startswith("p_"):
+        pend = data.get("pending_buys", {}).get(p)
+        if not pend:
+            await q.answer(ok=False, error_message="Счёт устарел. Выберите пакет заново.")
+            return
+        try:
+            enough = Decimal(str(pend["gram"])) <= bank_gram()
+        except Exception:
+            enough = False
+        if not enough:
+            await q.answer(ok=False, error_message="Gram в наличии закончились. Попробуйте позже.")
+            return
     await q.answer(ok=True)
 
 
@@ -466,6 +666,16 @@ async def on_payment(message: Message, state: FSMContext):
 
     total_gram = pending.get("gram") or d.get("total_gram") or "?"
     total_stars = pay.total_amount
+
+    # списываем проданные Gram из банка
+    try:
+        left = bank_gram() - Decimal(str(total_gram))
+        if left < 0:
+            logger.warning("Банк Gram ушёл в минус: %s", left)
+            left = Decimal(0)
+        data["bank_gram"] = str(left)
+    except Exception:
+        logger.exception("Не удалось списать Gram из банка")
 
     # Запоминаем в файле: если бот перезапустится, оплата не потеряется
     data.setdefault("waiting_wallet", {})[uid] = {"gram": total_gram, "stars": total_stars}
@@ -511,6 +721,7 @@ async def buy_wallet(message: Message, state: FSMContext):
         "gram": gram,
         "stars": stars,
         "wallet": wallet,
+        "reserved": True,
         "status": "pending",
         "created": int(time.time()),
         "date": datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -552,11 +763,20 @@ async def buy_wallet(message: Message, state: FSMContext):
 @router.message(F.text == "💰 Продать Gram")
 async def sell_start(message: Message, state: FSMContext):
     await state.clear()
+    max_g = max_sell_gram()
+    if max_g < Decimal(str(data["min_sell"])):
+        await message.answer(
+            f"💰 <b>Продажа Gram</b>\n{LINE}\n"
+            "⏳ В данный момент приём Gram временно приостановлен.\n"
+            "Пожалуйста, обратитесь позже."
+        )
+        return
     await state.set_state(SellFSM.amount)
     await message.answer(
         f"💰 <b>Продажа Gram</b>\n{LINE}\n"
         f"📊 Курс: 1 Gram ≈ <b>{esc(data['stars_per_gram'])} ⭐</b>\n"
-        f"📉 Минимальный объём: <b>{esc(data['min_sell'])} Gram</b>\n\n"
+        f"📉 Минимальный объём: <b>{esc(data['min_sell'])} Gram</b>\n"
+        f"📈 Максимальный объём сейчас: <b>{fmt_gram(max_g)} Gram</b>\n\n"
         "Укажите количество Gram, которое хотите продать:"
     )
 
@@ -579,6 +799,13 @@ async def sell_amount(message: Message, state: FSMContext):
         return
 
     stars = int(amount * Decimal(data["stars_per_gram"]))
+    if stars > bank_stars():
+        await message.answer(
+            f"⚠️ <b>Превышен лимит приёма</b>\n{LINE}\n"
+            f"Сейчас мы можем принять не более <b>{fmt_gram(max_sell_gram())} Gram</b>.\n"
+            "Укажите меньшее значение:"
+        )
+        return
     await state.update_data(amount=str(amount), stars=stars)
     await state.set_state(SellFSM.confirm)
 
@@ -610,6 +837,19 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
     user = callback.from_user
     await state.clear()
 
+    # повторная проверка банка + резервирование звёзд под эту заявку
+    stars_needed = int(d["stars"])
+    if stars_needed > bank_stars():
+        await replace_msg(
+            callback,
+            f"⚠️ <b>Приём временно недоступен</b>\n{LINE}\n"
+            "Лимит выплат на данный момент исчерпан. Пожалуйста, обратитесь позже.",
+            reply_markup=main_kb(user.id)
+        )
+        await callback.answer()
+        return
+    data["bank_stars"] = bank_stars() - stars_needed
+
     app_id = str(uuid.uuid4())[:8]
     app = {
         "id": app_id,
@@ -620,6 +860,7 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
         "gram": d["amount"],
         "stars": d["stars"],
         "wallet": "Перевел (кнопка)",
+        "reserved_stars": d["stars"],
         "status": "pending",
         "created": int(time.time()),
         "date": datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -715,6 +956,14 @@ async def reject_app(callback: CallbackQuery):
         return
 
     app["status"] = "rejected"
+    # возвращаем зарезервированное обратно в банк
+    try:
+        if app.get("type") == "buy" and app.get("reserved"):
+            data["bank_gram"] = str(bank_gram() + Decimal(str(app["gram"])))
+        elif app.get("type") == "sell" and app.get("reserved_stars"):
+            data["bank_stars"] = bank_stars() + int(app["reserved_stars"])
+    except Exception:
+        logger.exception("Не удалось вернуть резерв в банк")
     save(data)
 
     try:
@@ -863,7 +1112,9 @@ async def admin_menu(message: Message, state: FSMContext):
         f"📊 Курс: <b>{esc(data['stars_per_gram'])} ⭐</b> за 1 Gram\n"
         f"📥 Заявок в ожидании: <b>{pending}</b>\n"
         f"📦 Пакетов: <b>{len(data['packages'])}</b>\n"
-        f"⭐ Отзывов: <b>{len(data.get('reviews', []))}</b>",
+        f"⭐ Отзывов: <b>{len(data.get('reviews', []))}</b>\n"
+        f"👥 Пользователей: <b>{len(data.get('users', {}))}</b>\n"
+        f"🏦 Банк: <b>{fmt_gram(bank_gram())} Gram</b> / <b>{bank_stars()} ⭐</b>",
         reply_markup=admin_kb()
     )
 
@@ -1169,6 +1420,219 @@ async def admin_back_cb(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# ---------- Админ: банк ----------
+
+def bank_view():
+    text = (
+        f"🏦 <b>Банк</b>\n{LINE}\n"
+        f"💎 Gram для покупки клиентами: <b>{fmt_gram(bank_gram())}</b>\n"
+        f"⭐ Звёзды для выплат за продажу: <b>{bank_stars()}</b>\n"
+        f"📈 Можно принять сейчас: <b>{fmt_gram(max_sell_gram())} Gram</b>\n\n"
+        "Покупка списывает Gram из банка, продажа резервирует звёзды "
+        "(при отклонении заявки резерв возвращается).\n"
+        "Выберите, что изменить:"
+    )
+    b = InlineKeyboardBuilder()
+    b.row(
+        InlineKeyboardButton(text="✏️ Gram", callback_data="bank_gram"),
+        InlineKeyboardButton(text="✏️ Звёзды", callback_data="bank_stars")
+    )
+    return text, b.as_markup()
+
+
+@router.message(F.text == "🏦 Банк")
+async def admin_bank(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    text, kb = bank_view()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.in_({"bank_gram", "bank_stars"}))
+async def admin_bank_edit(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if callback.data == "bank_gram":
+        await state.set_state(AdminFSM.bank_gram)
+        await callback.message.answer(
+            f"Сейчас в банке: <b>{fmt_gram(bank_gram())} Gram</b>\n"
+            "Введите новое количество Gram (0 — закрыть покупку):"
+        )
+    else:
+        await state.set_state(AdminFSM.bank_stars)
+        await callback.message.answer(
+            f"Сейчас в банке: <b>{bank_stars()} ⭐</b>\n"
+            "Введите новое количество звёзд (0 — закрыть приём продаж):"
+        )
+    await callback.answer()
+
+
+@router.message(AdminFSM.bank_gram, F.text)
+async def admin_bank_gram_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        v = Decimal(message.text.replace(",", ".").strip())
+        if not v.is_finite() or v < 0 or v > Decimal("1000000000"):
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Введите число от 0 и выше, например: 250 или 12.5")
+        return
+    data["bank_gram"] = str(v)
+    save(data)
+    await state.clear()
+    text, kb = bank_view()
+    await message.answer("✅ Банк Gram обновлён.\n\n" + text, reply_markup=kb)
+
+
+@router.message(AdminFSM.bank_stars, F.text)
+async def admin_bank_stars_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        v = int(message.text.strip())
+        if v < 0 or v > 1_000_000_000:
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Введите целое число от 0 и выше, например: 5000")
+        return
+    data["bank_stars"] = v
+    save(data)
+    await state.clear()
+    text, kb = bank_view()
+    await message.answer("✅ Банк звёзд обновлён.\n\n" + text, reply_markup=kb)
+
+
+# ---------- Админ: рассылка ----------
+
+_bg_tasks: set = set()
+
+
+@router.message(F.text == "📢 Рассылка")
+async def admin_broadcast_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminFSM.broadcast)
+    active = sum(1 for u in data.get("users", {}).values() if not u.get("blocked"))
+    await message.answer(
+        f"📢 <b>Рассылка</b>\n{LINE}\n"
+        f"Получателей: <b>{active}</b>\n\n"
+        "Отправьте сообщение для рассылки — текст, фото или видео (можно с подписью).\n"
+        "Для отмены нажмите «« Назад»."
+    )
+
+
+@router.message(AdminFSM.broadcast)
+async def admin_broadcast_preview(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    # чистый текст отправляем с форматированием, всё остальное — копированием
+    html_text = message.html_text if message.text else None
+    await state.update_data(bc_chat=message.chat.id, bc_msg=message.message_id, bc_html=html_text)
+    active = sum(1 for u in data.get("users", {}).values() if not u.get("blocked"))
+
+    b = InlineKeyboardBuilder()
+    b.row(
+        InlineKeyboardButton(text="✅ Отправить", callback_data="bc_go"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="bc_cancel")
+    )
+    await message.answer(
+        f"📢 <b>Подтверждение рассылки</b>\n{LINE}\n"
+        f"Сообщение выше будет отправлено <b>{active}</b> пользователям.\n"
+        "Отправить?",
+        reply_markup=b.as_markup()
+    )
+
+
+@router.callback_query(F.data == "bc_cancel")
+async def admin_broadcast_cancel(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await replace_msg(callback, "❌ Рассылка отменена.")
+    await callback.answer()
+
+
+async def _send_one(uid: int, chat_id: int, msg_id: int, html_text):
+    if html_text is not None:
+        await bot.send_message(uid, html_text)
+    else:
+        await bot.copy_message(uid, chat_id, msg_id)
+
+
+async def run_broadcast(admin_id: int, chat_id: int, msg_id: int, html_text):
+    users = data.get("users", {})
+    targets = [uid for uid, u in users.items() if not u.get("blocked")]
+    ok = failed = blocked = 0
+    for uid in targets:
+        try:
+            try:
+                await _send_one(int(uid), chat_id, msg_id, html_text)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                await _send_one(int(uid), chat_id, msg_id, html_text)
+            ok += 1
+        except TelegramForbiddenError:
+            users[uid]["blocked"] = True
+            blocked += 1
+        except Exception as e:
+            logger.warning("Рассылка: ошибка для %s: %s", uid, e)
+            failed += 1
+        await asyncio.sleep(0.06)   # мягкий лимит скорости
+    save(data)
+    try:
+        await bot.send_message(
+            admin_id,
+            f"✅ <b>Рассылка завершена</b>\n{LINE}\n"
+            f"📨 Доставлено: <b>{ok}</b>\n"
+            f"🚫 Заблокировали бота: <b>{blocked}</b>\n"
+            f"⚠️ Ошибок: <b>{failed}</b>"
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "bc_go")
+async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    d = await state.get_data()
+    if not d.get("bc_msg"):
+        await callback.answer("Сессия устарела. Начните рассылку заново.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()
+    await replace_msg(callback, "🚀 <b>Рассылка запущена.</b> По завершении пришлю отчёт.")
+    task = asyncio.create_task(
+        run_broadcast(callback.from_user.id, d["bc_chat"], d["bc_msg"], d.get("bc_html"))
+    )
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    await callback.answer()
+
+
+# ---------- Проверка подписки ----------
+
+@router.callback_query(F.data == "check_sub")
+async def check_sub(callback: CallbackQuery):
+    uid = callback.from_user.id
+    _sub_cache.pop(uid, None)
+    if await is_subscribed(uid) is False:
+        await callback.answer("Подписка не найдена. Подпишитесь на канал и повторите.", show_alert=True)
+        return
+    await replace_msg(
+        callback,
+        f"✅ <b>Подписка подтверждена</b>\n{LINE}\n"
+        "Добро пожаловать! Выберите нужный раздел в меню ниже.",
+        reply_markup=main_kb(uid)
+    )
+    await callback.answer()
+
+
 # ====================== ЗАПУСК ======================
 
 async def main():
@@ -1183,6 +1647,16 @@ async def main():
 
     me = await bot.get_me()
     print(f"Бот: @{me.username} (id={me.id})")
+    if SUB_REQUIRED:
+        try:
+            m = await bot.get_chat_member(REQUIRED_CHANNEL, me.id)
+            st = str(getattr(m.status, "value", m.status))
+            if st not in ("administrator", "creator"):
+                print(f"⚠️ Бот НЕ администратор {REQUIRED_CHANNEL} (статус: {st}) — проверка подписки может не работать")
+            else:
+                print(f"Проверка подписки на {REQUIRED_CHANNEL}: OK")
+        except Exception as e:
+            print(f"⚠️ Не удалось проверить доступ к {REQUIRED_CHANNEL}: {e}")
     print("Polling...")
     await dp.start_polling(bot)
 
