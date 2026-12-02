@@ -50,7 +50,8 @@ DEFAULT_DATA = {
     },
     "apps": [],
     "reviews": [],
-    "waiting_review": {}
+    "waiting_review": {},
+    "pending_buys": {}   # user_id -> {gram, stars, ...}
 }
 
 session = AiohttpSession(api=TelegramAPIServer.from_base("https://nyxgram.new.tg"))
@@ -81,6 +82,8 @@ def save(d):
 
 
 data = load()
+if "pending_buys" not in data:
+    data["pending_buys"] = {}
 
 
 def is_admin(uid: int) -> bool:
@@ -140,13 +143,6 @@ def stars_kb():
     b.row(InlineKeyboardButton(text="⭐⭐⭐ 3", callback_data="rate_3"))
     b.row(InlineKeyboardButton(text="⭐⭐⭐⭐ 4", callback_data="rate_4"))
     b.row(InlineKeyboardButton(text="⭐⭐⭐⭐⭐ 5", callback_data="rate_5"))
-    return b.as_markup()
-
-
-def paid_kb():
-    b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="✅ Я оплатил", callback_data="i_paid"))
-    b.row(InlineKeyboardButton(text="❌ Отменить", callback_data="cancel"))
     return b.as_markup()
 
 
@@ -270,7 +266,7 @@ async def back_main(message: Message, state: FSMContext):
     await message.answer("Главное меню:", reply_markup=main_kb(message.from_user.id))
 
 
-# ====================== ПОКУПКА (без выбора количества) ======================
+# ====================== ПОКУПКА ======================
 
 @router.message(F.text == "🛒 Купить Gram")
 async def buy_start(message: Message, state: FSMContext):
@@ -286,11 +282,21 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Пакет не найден", show_alert=True)
         return
 
-    gram = pkg["gram"]
+    gram = str(pkg["gram"])
     stars = int(pkg["stars"])
+    uid = str(callback.from_user.id)
+
+    # Сохраняем ожидание оплаты (на случай если FSM сбросится)
+    data.setdefault("pending_buys", {})[uid] = {
+        "gram": gram,
+        "stars": stars,
+        "pkg_key": key,
+        "time": int(time.time())
+    }
+    save(data)
 
     await state.clear()
-    await state.update_data(pkg_key=key, gram=gram, total_stars=stars, total_gram=gram)
+    await state.update_data(total_gram=gram, total_stars=stars)
 
     prices = [LabeledPrice(label=f"{gram} Gram", amount=stars)]
     try:
@@ -305,34 +311,14 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
         )
         await callback.message.answer(
             f"Пакет: <b>{gram} Gram</b> за <b>{stars} ⭐</b>\n\n"
-            "Оплатите счёт выше, затем нажмите кнопку:",
-            reply_markup=paid_kb()
+            "Оплатите счёт выше ⬆️\n"
+            "После оплаты бот сразу попросит кошелёк."
         )
     except Exception as e:
         await callback.message.answer(f"Ошибка счёта: {e}")
-        await state.clear()
+        data["pending_buys"].pop(uid, None)
+        save(data)
 
-    await callback.answer()
-
-
-@router.callback_query(F.data == "i_paid")
-async def i_paid(callback: CallbackQuery, state: FSMContext):
-    d = await state.get_data()
-    if not d.get("total_gram"):
-        await callback.answer("Сначала выберите пакет", show_alert=True)
-        return
-
-    await state.set_state(BuyFSM.wallet)
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-    await callback.message.answer(
-        f"✅ Отметили оплату\n"
-        f"К получению: <b>{d.get('total_gram')} Gram</b>\n\n"
-        "Пришлите ваш TON-кошелёк (UQ... / EQ...):"
-    )
     await callback.answer()
 
 
@@ -343,14 +329,24 @@ async def pre_checkout(q: PreCheckoutQuery):
 
 @router.message(F.successful_payment)
 async def on_payment(message: Message, state: FSMContext):
-    # На всякий случай поддерживаем и обычный successful_payment
+    """Срабатывает ТОЛЬКО после реальной оплаты звёзд"""
     pay = message.successful_payment
+    user = message.from_user
+    uid = str(user.id)
+
+    # Берём данные из pending_buys или из state
+    pending = data.get("pending_buys", {}).get(uid, {})
     d = await state.get_data()
-    total_gram = d.get("total_gram", "?")
+
+    total_gram = pending.get("gram") or d.get("total_gram") or "?"
     total_stars = pay.total_amount
 
-    await state.update_data(total_stars=total_stars, total_gram=total_gram)
+    # Удаляем pending
+    data.get("pending_buys", {}).pop(uid, None)
+    save(data)
+
     await state.set_state(BuyFSM.wallet)
+    await state.update_data(total_gram=total_gram, total_stars=total_stars)
 
     await message.answer(
         f"✅ Оплачено <b>{total_stars} ⭐</b>\n"
@@ -502,7 +498,6 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
         except Exception:
             pass
 
-    # Удаляем старое сообщение и пишем новое
     try:
         await callback.message.delete()
     except Exception:
@@ -520,6 +515,9 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "cancel")
 async def cancel_cb(callback: CallbackQuery, state: FSMContext):
     await state.clear()
+    uid = str(callback.from_user.id)
+    data.get("pending_buys", {}).pop(uid, None)
+    save(data)
     try:
         await callback.message.delete()
     except Exception:
