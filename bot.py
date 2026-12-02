@@ -26,8 +26,8 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-BOT_TOKEN = "СЮДА_ВСТАВЬ_ТОКЕН"
-ADMIN_IDS = [123456789]          # свой NyxGram ID
+BOT_TOKEN = "1780245329:C22BfCkKnn6XfytVrEIxU0QUjE_0bObg84y"
+ADMIN_IDS = [1780244725]          # свой NyxGram ID
 ADMIN_USERNAME = "IMPERATOR"     # куда слать Gram при продаже
 # =======================================================
 
