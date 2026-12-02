@@ -95,7 +95,8 @@ class InReview(Filter):
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="🛒 Купить Gram"), KeyboardButton(text="💰 Продать Gram"))
-    b.row(KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="🆘 Поддержка"))
+    b.row(KeyboardButton(text="📋 Мои заявки"), KeyboardButton(text="⭐ Отзывы"))
+    b.row(KeyboardButton(text="🆘 Поддержка"))
     if is_admin(uid):
         b.row(KeyboardButton(text="🛠 Админ"))
     return b.as_markup(resize_keyboard=True)
@@ -142,8 +143,16 @@ def stars_kb():
     return b.as_markup()
 
 
+def paid_kb():
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="✅ Я оплатил", callback_data="i_paid"))
+    b.row(InlineKeyboardButton(text="❌ Отменить", callback_data="cancel"))
+    return b.as_markup()
+
+
 def sell_confirm_kb():
     b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text=f"👤 Открыть @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}"))
     b.row(
         InlineKeyboardButton(text="✅ Перевел", callback_data="sell_done"),
         InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")
@@ -152,8 +161,6 @@ def sell_confirm_kb():
 
 
 class BuyFSM(StatesGroup):
-    qty = State()
-    waiting_pay = State()   # после отправки счёта — ждём оплату
     wallet = State()
 
 
@@ -171,13 +178,6 @@ class AdminFSM(StatesGroup):
 
 class ReviewEditFSM(StatesGroup):
     text = State()
-
-
-async def try_delete(message: Message):
-    try:
-        await message.delete()
-    except Exception:
-        pass
 
 
 # ====================== ОСНОВНЫЕ ======================
@@ -204,6 +204,33 @@ async def support(message: Message):
         f"🆘 <b>Техподдержка</b>\n\n"
         f"По всем вопросам пишите: @{SUPPORT_USERNAME}"
     )
+
+
+@router.message(F.text == "📋 Мои заявки")
+async def my_apps(message: Message):
+    uid = message.from_user.id
+    apps = [a for a in data.get("apps", []) if a.get("user_id") == uid][-10:]
+    if not apps:
+        await message.answer("У вас пока нет заявок.")
+        return
+
+    status_map = {
+        "pending": "⏳ Ожидает подтверждения",
+        "accepted": "✅ Выполнена",
+        "rejected": "❌ Отклонена"
+    }
+
+    for a in reversed(apps):
+        st = status_map.get(a.get("status"), a.get("status"))
+        typ = "🛒 Покупка" if a.get("type") == "buy" else "💰 Продажа"
+        text = (
+            f"{typ} #{a.get('id')}\n"
+            f"Gram: <b>{a.get('gram')}</b>\n"
+            f"Звёзды: {a.get('stars')}\n"
+            f"Статус: {st}\n"
+            f"Дата: {a.get('date', '—')}"
+        )
+        await message.answer(text)
 
 
 @router.message(F.text == "⭐ Отзывы")
@@ -243,7 +270,7 @@ async def back_main(message: Message, state: FSMContext):
     await message.answer("Главное меню:", reply_markup=main_kb(message.from_user.id))
 
 
-# ====================== ПОКУПКА ======================
+# ====================== ПОКУПКА (без выбора количества) ======================
 
 @router.message(F.text == "🛒 Купить Gram")
 async def buy_start(message: Message, state: FSMContext):
@@ -259,65 +286,54 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Пакет не найден", show_alert=True)
         return
 
+    gram = pkg["gram"]
+    stars = int(pkg["stars"])
+
     await state.clear()
-    await state.update_data(pkg_key=key, gram=pkg["gram"], price=int(pkg["stars"]))
-    await state.set_state(BuyFSM.qty)
+    await state.update_data(pkg_key=key, gram=gram, total_stars=stars, total_gram=gram)
 
-    # Новое сообщение, не редактируем старое
-    await callback.message.answer(
-        f"Пакет: <b>{pkg['gram']} Gram</b> за {pkg['stars']} ⭐\n\n"
-        "Сколько таких пакетов купить? (1–20)"
-    )
-    await callback.answer()
-
-
-@router.message(BuyFSM.qty)
-async def buy_qty(message: Message, state: FSMContext):
-    try:
-        qty = int(message.text.strip())
-        if not 1 <= qty <= 20:
-            raise ValueError
-    except Exception:
-        await message.answer("Введите число от 1 до 20:")
-        return
-
-    d = await state.get_data()
-    if not d.get("price"):
-        await state.clear()
-        await message.answer("Сессия устарела. Нажмите «🛒 Купить Gram» заново.")
-        return
-
-    total_stars = d["price"] * qty
-    total_gram = str(Decimal(d["gram"]) * qty)
-
-    await state.update_data(qty=qty, total_stars=total_stars, total_gram=total_gram)
-
-    prices = [LabeledPrice(label=f"{total_gram} Gram", amount=total_stars)]
+    prices = [LabeledPrice(label=f"{gram} Gram", amount=stars)]
     try:
         await bot.send_invoice(
-            chat_id=message.from_user.id,
-            title=f"Покупка {total_gram} Gram",
-            description=f"{qty} × {d['gram']} Gram",
-            payload=f"buy_{message.from_user.id}_{int(time.time())}",
+            chat_id=callback.from_user.id,
+            title=f"Покупка {gram} Gram",
+            description=f"{gram} Gram",
+            payload=f"buy_{callback.from_user.id}_{int(time.time())}",
             currency="XTR",
             prices=prices,
             provider_token="",
         )
-        # ВАЖНО: уходим из состояния qty, чтобы больше не просило число
-        await state.set_state(BuyFSM.waiting_pay)
-        await message.answer(
-            "Оплатите счёт выше ⬆️\n"
-            "После оплаты бот продолжит автоматически."
+        await callback.message.answer(
+            f"Пакет: <b>{gram} Gram</b> за <b>{stars} ⭐</b>\n\n"
+            "Оплатите счёт выше, затем нажмите кнопку:",
+            reply_markup=paid_kb()
         )
     except Exception as e:
-        await message.answer(f"Ошибка счёта: {e}")
+        await callback.message.answer(f"Ошибка счёта: {e}")
         await state.clear()
 
+    await callback.answer()
 
-@router.message(BuyFSM.waiting_pay)
-async def waiting_pay_msg(message: Message, state: FSMContext):
-    # Любой текст пока ждём оплату — просто напоминаем
-    await message.answer("Сначала оплатите счёт выше. После оплаты бот сам продолжит.")
+
+@router.callback_query(F.data == "i_paid")
+async def i_paid(callback: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    if not d.get("total_gram"):
+        await callback.answer("Сначала выберите пакет", show_alert=True)
+        return
+
+    await state.set_state(BuyFSM.wallet)
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    await callback.message.answer(
+        f"✅ Отметили оплату\n"
+        f"К получению: <b>{d.get('total_gram')} Gram</b>\n\n"
+        "Пришлите ваш TON-кошелёк (UQ... / EQ...):"
+    )
+    await callback.answer()
 
 
 @router.pre_checkout_query()
@@ -327,32 +343,14 @@ async def pre_checkout(q: PreCheckoutQuery):
 
 @router.message(F.successful_payment)
 async def on_payment(message: Message, state: FSMContext):
+    # На всякий случай поддерживаем и обычный successful_payment
     pay = message.successful_payment
     d = await state.get_data()
-
     total_gram = d.get("total_gram", "?")
     total_stars = pay.total_amount
-    user = message.from_user
 
-    app_id = str(uuid.uuid4())[:8]
-    app = {
-        "id": app_id,
-        "type": "buy",
-        "user_id": user.id,
-        "username": user.username or "",
-        "name": user.full_name,
-        "gram": total_gram,
-        "stars": total_stars,
-        "wallet": "",
-        "status": "pending",
-        "created": int(time.time()),
-        "date": datetime.now().strftime("%d.%m.%Y %H:%M")
-    }
-    data["apps"].append(app)
-    save(data)
-
+    await state.update_data(total_stars=total_stars, total_gram=total_gram)
     await state.set_state(BuyFSM.wallet)
-    await state.update_data(app_id=app_id, total_gram=total_gram, total_stars=total_stars)
 
     await message.answer(
         f"✅ Оплачено <b>{total_stars} ⭐</b>\n"
@@ -369,16 +367,26 @@ async def buy_wallet(message: Message, state: FSMContext):
         return
 
     d = await state.get_data()
-    app_id = d.get("app_id")
     await state.clear()
 
-    for a in data["apps"]:
-        if a["id"] == app_id:
-            a["wallet"] = wallet
-            break
+    user = message.from_user
+    app_id = str(uuid.uuid4())[:8]
+    app = {
+        "id": app_id,
+        "type": "buy",
+        "user_id": user.id,
+        "username": user.username or "",
+        "name": user.full_name,
+        "gram": d.get("total_gram", "?"),
+        "stars": d.get("total_stars", 0),
+        "wallet": wallet,
+        "status": "pending",
+        "created": int(time.time()),
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M")
+    }
+    data["apps"].append(app)
     save(data)
 
-    user = message.from_user
     uname = f"@{user.username}" if user.username else "нет"
     kb = InlineKeyboardBuilder()
     kb.row(
@@ -432,13 +440,15 @@ async def sell_amount(message: Message, state: FSMContext):
     await state.update_data(amount=str(amount), stars=stars)
     await state.set_state(SellFSM.confirm)
 
-    await try_delete(message)
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
     text = (
         f"Вы продаёте <b>{amount} Gram</b> ≈ <b>{stars} ⭐</b>\n\n"
-        f"➡️ Переведите <b>{amount} Gram</b> пользователю:\n"
-        f"<b>@{ADMIN_USERNAME}</b>\n\n"
-        f"После перевода нажмите кнопку ниже:"
+        f"➡️ Переведите <b>{amount} Gram</b> на аккаунт ниже\n"
+        f"и нажмите «Перевел»:"
     )
     await message.answer(text, reply_markup=sell_confirm_kb())
 
@@ -492,10 +502,16 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
         except Exception:
             pass
 
+    # Удаляем старое сообщение и пишем новое
     try:
-        await callback.message.edit_text("✅ Заявка отправлена. Ожидайте проверки.")
+        await callback.message.delete()
     except Exception:
-        await callback.message.answer("✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
+        pass
+
+    await callback.message.answer(
+        "✅ Заявка отправлена. Ожидайте проверки.",
+        reply_markup=main_kb(user.id)
+    )
     await callback.answer()
 
 
