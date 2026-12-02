@@ -3,6 +3,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,12 +27,12 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 # ====================== НАСТРОЙКИ ======================
-BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"          # <-- вставь настоящий токен
-ADMIN_IDS = [1780244725]                   # <-- свой ID из /myid
+BOT_TOKEN = "1780244910:3w76BfhKvSndL_bnKWL8M3SZNLXQfZFWELE"
+ADMIN_IDS = [1780244725]
 ADMIN_USERNAME = "IMPERATOR"
+SUPPORT_USERNAME = "IMPERATOR"   # техподдержка
 # =======================================================
 
-# Показываем важные сообщения в консоль
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger("bot")
 
@@ -52,10 +53,7 @@ DEFAULT_DATA = {
     "waiting_review": {}
 }
 
-# NyxGram API
-API_SERVER = TelegramAPIServer.from_base("https://nyxgram.new.tg")
-session = AiohttpSession(api=API_SERVER)
-
+session = AiohttpSession(api=TelegramAPIServer.from_base("https://nyxgram.new.tg"))
 bot = Bot(
     token=BOT_TOKEN,
     session=session,
@@ -97,7 +95,7 @@ class InReview(Filter):
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="🛒 Купить Gram"), KeyboardButton(text="💰 Продать Gram"))
-    b.row(KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="📊 Курс"))
+    b.row(KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="🆘 Поддержка"))
     if is_admin(uid):
         b.row(KeyboardButton(text="🛠 Админ"))
     return b.as_markup(resize_keyboard=True)
@@ -135,10 +133,22 @@ def packages_admin_kb():
 
 
 def stars_kb():
+    # Каждая оценка на отдельной строке — не сжимается
     b = InlineKeyboardBuilder()
-    for i in range(1, 6):
-        b.add(InlineKeyboardButton(text="⭐" * i, callback_data=f"rate_{i}"))
-    b.adjust(5)
+    b.row(InlineKeyboardButton(text="⭐ 1", callback_data="rate_1"))
+    b.row(InlineKeyboardButton(text="⭐⭐ 2", callback_data="rate_2"))
+    b.row(InlineKeyboardButton(text="⭐⭐⭐ 3", callback_data="rate_3"))
+    b.row(InlineKeyboardButton(text="⭐⭐⭐⭐ 4", callback_data="rate_4"))
+    b.row(InlineKeyboardButton(text="⭐⭐⭐⭐⭐ 5", callback_data="rate_5"))
+    return b.as_markup()
+
+
+def sell_confirm_kb():
+    b = InlineKeyboardBuilder()
+    b.row(
+        InlineKeyboardButton(text="✅ Перевел", callback_data="sell_done"),
+        InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")
+    )
     return b.as_markup()
 
 
@@ -149,7 +159,7 @@ class BuyFSM(StatesGroup):
 
 class SellFSM(StatesGroup):
     amount = State()
-    proof = State()
+    confirm = State()
 
 
 class AdminFSM(StatesGroup):
@@ -159,7 +169,18 @@ class AdminFSM(StatesGroup):
     pack_stars = State()
 
 
-# ====================== ХЕНДЛЕРЫ ======================
+class ReviewEditFSM(StatesGroup):
+    text = State()
+
+
+async def try_delete(message: Message):
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+# ====================== ОСНОВНЫЕ ======================
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
@@ -177,27 +198,44 @@ async def cmd_myid(message: Message):
     await message.answer(f"Твой ID:\n<code>{message.from_user.id}</code>")
 
 
-@router.message(F.text == "📊 Курс")
-async def show_rate(message: Message):
+@router.message(F.text == "🆘 Поддержка")
+async def support(message: Message):
     await message.answer(
-        f"<b>Текущий курс</b>\n"
-        f"1 Gram ≈ <b>{data['stars_per_gram']}</b> ⭐\n"
-        f"Мин. продажа: {data['min_sell']} Gram"
+        f"🆘 <b>Техподдержка</b>\n\n"
+        f"По всем вопросам пишите: @{SUPPORT_USERNAME}"
     )
 
 
 @router.message(F.text == "⭐ Отзывы")
 async def show_reviews(message: Message):
-    reviews = data.get("reviews", [])[-10:]
+    reviews = data.get("reviews", [])[-15:]
     if not reviews:
         await message.answer("Отзывов пока нет.")
         return
-    text = "<b>⭐ Последние отзывы:</b>\n\n"
+
+    await message.answer("<b>⭐ Последние отзывы:</b>")
+
     for r in reversed(reviews):
         stars = "⭐" * int(r.get("stars", 5))
         name = r.get("name", "Аноним")
-        text += f"{stars} <b>{name}</b>\n{r.get('text', '')}\n\n"
-    await message.answer(text)
+        dt = r.get("date", "")
+        rid = r.get("id", "")
+        text = f"{stars} <b>{name}</b>"
+        if dt:
+            text += f" <i>({dt})</i>"
+        text += f"\n{r.get('text', '')}"
+
+        # Если это отзыв текущего пользователя — даём кнопки управления
+        kb = None
+        if r.get("user_id") == message.from_user.id and rid:
+            b = InlineKeyboardBuilder()
+            b.row(
+                InlineKeyboardButton(text="✏️ Изменить", callback_data=f"redit_{rid}"),
+                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"rdel_{rid}")
+            )
+            kb = b.as_markup()
+
+        await message.answer(text, reply_markup=kb)
 
 
 @router.message(F.text == "« Назад")
@@ -206,7 +244,8 @@ async def back_main(message: Message, state: FSMContext):
     await message.answer("Главное меню:", reply_markup=main_kb(message.from_user.id))
 
 
-# ---------- Покупка ----------
+# ====================== ПОКУПКА ======================
+
 @router.message(F.text == "🛒 Купить Gram")
 async def buy_start(message: Message, state: FSMContext):
     await state.clear()
@@ -242,6 +281,8 @@ async def buy_qty(message: Message, state: FSMContext):
     d = await state.get_data()
     total_stars = d["price"] * qty
     total_gram = str(Decimal(d["gram"]) * qty)
+
+    # Сохраняем данные ДО отправки счёта
     await state.update_data(qty=qty, total_stars=total_stars, total_gram=total_gram)
 
     prices = [LabeledPrice(label=f"{total_gram} Gram", amount=total_stars)]
@@ -255,7 +296,8 @@ async def buy_qty(message: Message, state: FSMContext):
             prices=prices,
             provider_token="",
         )
-        await message.answer("Оплатите счёт выше ⬆️")
+        # НЕ очищаем state — ждём successful_payment
+        await message.answer("Оплатите счёт выше ⬆️\nПосле оплаты бот продолжит автоматически.")
     except Exception as e:
         await message.answer(f"Ошибка счёта: {e}")
         await state.clear()
@@ -270,11 +312,16 @@ async def pre_checkout(q: PreCheckoutQuery):
 async def on_payment(message: Message, state: FSMContext):
     pay = message.successful_payment
     d = await state.get_data()
-    total_gram = d.get("total_gram", "?")
-    total_stars = pay.total_amount
-    user = message.from_user
 
+    # Если state пустой (редко) — берём из payload
+    total_gram = d.get("total_gram")
+    total_stars = pay.total_amount
+    if not total_gram:
+        total_gram = "?"
+
+    user = message.from_user
     app_id = str(uuid.uuid4())[:8]
+
     app = {
         "id": app_id,
         "type": "buy",
@@ -285,7 +332,8 @@ async def on_payment(message: Message, state: FSMContext):
         "stars": total_stars,
         "wallet": "",
         "status": "pending",
-        "created": int(time.time())
+        "created": int(time.time()),
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M")
     }
     data["apps"].append(app)
     save(data)
@@ -342,17 +390,19 @@ async def buy_wallet(message: Message, state: FSMContext):
     await message.answer("✅ Заявка создана. Ожидайте выдачи Gram.", reply_markup=main_kb(user.id))
 
 
-# ---------- Продажа ----------
+# ====================== ПРОДАЖА ======================
+
 @router.message(F.text == "💰 Продать Gram")
 async def sell_start(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(SellFSM.amount)
-    await message.answer(
+    msg = await message.answer(
         f"<b>💰 Продажа Gram</b>\n"
         f"Мин: {data['min_sell']} Gram\n"
         f"Курс: 1 ≈ {data['stars_per_gram']} ⭐\n\n"
         "Сколько Gram продаёте?"
     )
+    await state.update_data(prompt_msg_id=msg.message_id)
 
 
 @router.message(SellFSM.amount)
@@ -368,21 +418,29 @@ async def sell_amount(message: Message, state: FSMContext):
 
     stars = int(amount * Decimal(data["stars_per_gram"]))
     await state.update_data(amount=str(amount), stars=stars)
-    await state.set_state(SellFSM.proof)
+    await state.set_state(SellFSM.confirm)
 
-    await message.answer(
+    # Удаляем сообщение пользователя с цифрой
+    await try_delete(message)
+
+    text = (
         f"Вы продаёте <b>{amount} Gram</b> ≈ <b>{stars} ⭐</b>\n\n"
-        f"➡️ Переведите <b>{amount} Gram</b> на аккаунт:\n"
+        f"➡️ Переведите <b>{amount} Gram</b> пользователю:\n"
         f"<b>@{ADMIN_USERNAME}</b>\n\n"
-        "После перевода пришлите хеш / скрин / подтверждение:"
+        f"После перевода нажмите кнопку ниже:"
     )
+    await message.answer(text, reply_markup=sell_confirm_kb())
 
 
-@router.message(SellFSM.proof)
-async def sell_proof(message: Message, state: FSMContext):
-    proof = message.text or message.caption or "—"
+@router.callback_query(F.data == "sell_done")
+async def sell_done(callback: CallbackQuery, state: FSMContext):
     d = await state.get_data()
-    user = message.from_user
+    if not d.get("amount"):
+        await callback.answer("Сессия устарела, начните заново", show_alert=True)
+        await state.clear()
+        return
+
+    user = callback.from_user
     await state.clear()
 
     app_id = str(uuid.uuid4())[:8]
@@ -394,9 +452,10 @@ async def sell_proof(message: Message, state: FSMContext):
         "name": user.full_name,
         "gram": d["amount"],
         "stars": d["stars"],
-        "wallet": proof,
+        "wallet": "Перевел (кнопка)",
         "status": "pending",
-        "created": int(time.time())
+        "created": int(time.time()),
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M")
     }
     data["apps"].append(app)
     save(data)
@@ -414,7 +473,7 @@ async def sell_proof(message: Message, state: FSMContext):
         f"ID: <code>{user.id}</code>\n"
         f"Gram: <b>{d['amount']}</b>\n"
         f"Звёзды: ≈ {d['stars']}\n"
-        f"Доказательство:\n<code>{proof}</code>"
+        f"Статус: пользователь нажал «Перевел»"
     )
     for aid in ADMIN_IDS:
         try:
@@ -422,10 +481,30 @@ async def sell_proof(message: Message, state: FSMContext):
         except Exception:
             pass
 
-    await message.answer("✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
+    try:
+        await callback.message.edit_text("✅ Заявка отправлена. Ожидайте проверки.")
+    except Exception:
+        await callback.message.answer("✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
+    await callback.answer()
 
 
-# ---------- Принять / Отклонить ----------
+# ====================== ОТМЕНА ======================
+
+@router.callback_query(F.data == "cancel")
+async def cancel_cb(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await callback.message.delete()
+    except Exception:
+        try:
+            await callback.message.edit_text("Отменено.")
+        except Exception:
+            pass
+    await callback.answer("Отменено")
+
+
+# ====================== ПРИНЯТЬ / ОТКЛОНИТЬ ======================
+
 @router.callback_query(F.data.startswith("acc_"))
 async def accept_app(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -481,7 +560,8 @@ async def reject_app(callback: CallbackQuery):
     await callback.answer("Отклонено")
 
 
-# ---------- Отзывы ----------
+# ====================== ОТЗЫВЫ ======================
+
 @router.message(InReview(), F.text)
 async def review_text(message: Message, state: FSMContext):
     text = (message.text or "").strip()
@@ -504,12 +584,29 @@ async def rate_review(callback: CallbackQuery, state: FSMContext):
     d = await state.get_data()
     await state.clear()
 
+    # Если это редактирование существующего отзыва
+    edit_id = d.get("edit_review_id")
+    if edit_id:
+        for r in data.get("reviews", []):
+            if r.get("id") == edit_id and r.get("user_id") == callback.from_user.id:
+                r["text"] = d.get("review_text", r.get("text", ""))
+                r["stars"] = stars
+                r["date"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+                break
+        save(data)
+        await callback.message.edit_text("✅ Отзыв обновлён!")
+        await callback.answer()
+        return
+
     review = {
+        "id": str(uuid.uuid4())[:8],
+        "user_id": callback.from_user.id,
         "name": callback.from_user.full_name,
         "username": callback.from_user.username or "",
         "text": d.get("review_text", ""),
         "stars": stars,
-        "time": int(time.time())
+        "time": int(time.time()),
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M")
     }
     data.setdefault("reviews", []).append(review)
     data["reviews"] = data["reviews"][-50:]
@@ -519,14 +616,52 @@ async def rate_review(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.callback_query(F.data == "cancel")
-async def cancel_cb(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.edit_text("Отменено.")
+# ---------- Удаление / изменение своего отзыва ----------
+@router.callback_query(F.data.startswith("rdel_"))
+async def review_delete(callback: CallbackQuery):
+    rid = callback.data[5:]
+    reviews = data.get("reviews", [])
+    new_list = [r for r in reviews if not (r.get("id") == rid and r.get("user_id") == callback.from_user.id)]
+    if len(new_list) == len(reviews):
+        await callback.answer("Нельзя удалить чужой отзыв", show_alert=True)
+        return
+    data["reviews"] = new_list
+    save(data)
+    try:
+        await callback.message.delete()
+    except Exception:
+        await callback.message.edit_text("🗑 Отзыв удалён")
+    await callback.answer("Удалено")
+
+
+@router.callback_query(F.data.startswith("redit_"))
+async def review_edit_start(callback: CallbackQuery, state: FSMContext):
+    rid = callback.data[6:]
+    review = next((r for r in data.get("reviews", []) if r.get("id") == rid and r.get("user_id") == callback.from_user.id), None)
+    if not review:
+        await callback.answer("Отзыв не найден", show_alert=True)
+        return
+    await state.update_data(edit_review_id=rid)
+    await state.set_state(ReviewEditFSM.text)
+    await callback.message.answer(
+        f"Текущий текст:\n<i>{review.get('text', '')}</i>\n\n"
+        "Напишите новый текст отзыва:"
+    )
     await callback.answer()
 
 
-# ---------- Админ ----------
+@router.message(ReviewEditFSM.text)
+async def review_edit_text(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if len(text) < 3:
+        await message.answer("Слишком короткий текст. Напишите ещё раз:")
+        return
+    await state.update_data(review_text=text)
+    await message.answer("Теперь выберите новую оценку:", reply_markup=stars_kb())
+
+
+# ====================== АДМИН ======================
+
 @router.message(F.text == "🛠 Админ")
 async def admin_menu(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -709,7 +844,10 @@ async def add_pack_stars(message: Message, state: FSMContext):
 @router.callback_query(F.data == "admin_back")
 async def admin_back_cb(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.edit_text("Админ-панель")
+    try:
+        await callback.message.delete()
+    except Exception:
+        await callback.message.edit_text("Админ-панель")
     await callback.answer()
 
 
@@ -718,20 +856,16 @@ async def admin_back_cb(callback: CallbackQuery, state: FSMContext):
 async def main():
     print("=" * 50)
     print("NyxGram Exchange Bot starting...")
-    print(f"API: https://nyxgram.new.tg")
     print("=" * 50)
-
     try:
-        # Важно: удаляем webhook, иначе polling не работает
         await bot.delete_webhook(drop_pending_updates=True)
-        print("Webhook удалён, запускаем polling...")
+        print("Webhook удалён")
     except Exception as e:
-        print(f"Предупреждение при удалении webhook: {e}")
+        print(f"Webhook: {e}")
 
     me = await bot.get_me()
-    print(f"Бот запущен: @{me.username} (id={me.id})")
-    print("Ожидаем сообщения...")
-
+    print(f"Бот: @{me.username} (id={me.id})")
+    print("Polling...")
     await dp.start_polling(bot)
 
 
