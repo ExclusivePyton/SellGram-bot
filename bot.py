@@ -46,6 +46,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("bot")
 
 DATA_FILE = Path("data.json")
+LINE = "━━━━━━━━━━━━━━━━━━"
 
 DEFAULT_DATA = {
     "stars_per_gram": "15.5",
@@ -107,6 +108,25 @@ def load():
 
 
 data = load()
+
+
+def _migrate_reviews():
+    """Старые отзывы могли быть без id (или с битым id) — из-за этого их нельзя было удалить."""
+    changed = False
+    used = set()
+    for r in data.get("reviews", []):
+        rid = str(r.get("id") or "")
+        if not rid or "_" in rid or rid in used:
+            rid = uuid.uuid4().hex[:8]
+        if r.get("id") != rid:
+            r["id"] = rid
+            changed = True
+        used.add(rid)
+    if changed:
+        save(data)
+
+
+_migrate_reviews()
 
 
 def is_admin(uid: int) -> bool:
@@ -203,7 +223,6 @@ def stars_kb():
 
 def sell_confirm_kb():
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text=f"👤 Открыть @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}"))
     b.row(
         InlineKeyboardButton(text="✅ Перевел", callback_data="sell_done"),
         InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")
@@ -237,16 +256,18 @@ class ReviewEditFSM(StatesGroup):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        f"👋 <b>NyxGram Exchange</b>\n"
-        f"Курс: 1 Gram ≈ <b>{esc(data['stars_per_gram'])}</b> ⭐\n\n"
-        "Выберите действие кнопками внизу:",
+        f"💎 <b>NyxGram Exchange</b>\n{LINE}\n"
+        "Надёжный обмен Gram на Telegram Stars.\n\n"
+        f"📊 <b>Актуальный курс</b>\n1 Gram ≈ <b>{esc(data['stars_per_gram'])} ⭐</b>\n\n"
+        "Выберите нужный раздел в меню ниже.",
         reply_markup=main_kb(message.from_user.id)
     )
     w = data.get("waiting_wallet", {}).get(str(message.from_user.id))
     if w:
         await message.answer(
-            f"💳 Вы оплатили <b>{esc(w['gram'])} Gram</b>, но ещё не прислали кошелёк.\n"
-            "Пришлите TON-кошелёк (UQ... / EQ...) сообщением:"
+            f"💳 <b>Ожидается адрес кошелька</b>\n{LINE}\n"
+            f"Оплата за <b>{esc(w['gram'])} Gram</b> получена.\n"
+            "Для выдачи пришлите адрес TON-кошелька (UQ… / EQ…) одним сообщением."
         )
 
 
@@ -258,8 +279,9 @@ async def cmd_myid(message: Message):
 @router.message(F.text == "🆘 Поддержка")
 async def support(message: Message):
     await message.answer(
-        f"🆘 <b>Техподдержка</b>\n\n"
-        f"По всем вопросам пишите: @{esc(SUPPORT_USERNAME)}"
+        f"🆘 <b>Служба поддержки</b>\n{LINE}\n"
+        "Мы на связи и поможем с любым вопросом по обмену.\n\n"
+        f"👤 Контакт: @{esc(SUPPORT_USERNAME)}"
     )
 
 
@@ -270,7 +292,7 @@ async def my_apps(message: Message):
     uid = message.from_user.id
     apps = [a for a in data.get("apps", []) if a.get("user_id") == uid][-10:]
     if not apps:
-        await message.answer("У вас пока нет заявок.")
+        await message.answer(f"📋 <b>Мои заявки</b>\n{LINE}\nУ вас пока нет заявок.")
         return
 
     status_map = {
@@ -284,13 +306,14 @@ async def my_apps(message: Message):
         st = status_map.get(a.get("status"), esc(a.get("status")))
         typ = "🛒 Покупка" if a.get("type") == "buy" else "💰 Продажа"
         blocks.append(
-            f"{typ} <b>#{esc(a.get('id'))}</b>\n"
-            f"Gram: <b>{esc(a.get('gram'))}</b> | Звёзды: {esc(a.get('stars'))}\n"
-            f"Статус: {st}\n"
-            f"Дата: {esc(a.get('date', '—'))}"
+            f"{typ} · <b>№{esc(a.get('id'))}</b>\n"
+            f"├ Объём: <b>{esc(a.get('gram'))} Gram</b>\n"
+            f"├ Сумма: <b>{esc(a.get('stars'))} ⭐</b>\n"
+            f"├ Статус: {st}\n"
+            f"└ Дата: {esc(a.get('date', '—'))}"
         )
 
-    await message.answer("<b>📋 Ваши заявки:</b>\n\n" + "\n\n".join(blocks))
+    await message.answer(f"📋 <b>Мои заявки</b>\n{LINE}\n\n" + "\n\n".join(blocks))
 
 
 # ---------- Отзывы (одним сообщением) ----------
@@ -299,9 +322,9 @@ def build_reviews_view(viewer_id: int):
     """Возвращает (text, markup) — все последние отзывы в одном сообщении."""
     reviews = list(reversed(data.get("reviews", [])[-15:]))  # новые сверху
     if not reviews:
-        return "Отзывов пока нет.", None
+        return f"⭐ <b>Отзывы клиентов</b>\n{LINE}\nОтзывов пока нет. Станьте первым!", None
 
-    header = "<b>⭐ Последние отзывы:</b>\n"
+    header = f"⭐ <b>Отзывы клиентов</b>\n{LINE}\n"
     blocks = []
     total = len(header)
     for i, r in enumerate(reviews, 1):
@@ -355,7 +378,12 @@ async def buy_start(message: Message, state: FSMContext):
     if not data["packages"]:
         await message.answer("Пакетов пока нет.")
         return
-    await message.answer("<b>🛒 Выберите пакет:</b>", reply_markup=packages_kb())
+    await message.answer(
+        f"🛒 <b>Покупка Gram</b>\n{LINE}\n"
+        "Выберите подходящий пакет.\n"
+        "Оплата производится в Telegram Stars ⭐",
+        reply_markup=packages_kb()
+    )
 
 
 def drop_user_pending(uid: int):
@@ -401,13 +429,15 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
             provider_token="",
         )
         await callback.message.answer(
-            f"Пакет: <b>{esc(gram)} Gram</b> за <b>{stars} ⭐</b>\n\n"
+            f"🧾 <b>Счёт на оплату</b>\n{LINE}\n"
+            f"Пакет: <b>{esc(gram)} Gram</b>\n"
+            f"Стоимость: <b>{stars} ⭐</b>\n\n"
             "Оплатите счёт выше ⬆️\n"
-            "После оплаты бот сразу попросит кошелёк."
+            "После оплаты бот запросит адрес вашего TON-кошелька."
         )
     except Exception as e:
         logger.exception("send_invoice failed")
-        await callback.message.answer(f"Ошибка счёта: {esc(e)}")
+        await callback.message.answer(f"⚠️ Не удалось создать счёт. Попробуйте позже.\n<code>{esc(e)}</code>")
         data["pending_buys"].pop(payload, None)
         save(data)
 
@@ -444,9 +474,10 @@ async def on_payment(message: Message, state: FSMContext):
     await state.set_state(BuyFSM.wallet)
 
     await message.answer(
-        f"✅ Оплачено <b>{total_stars} ⭐</b>\n"
+        f"✅ <b>Оплата получена</b>\n{LINE}\n"
+        f"Оплачено: <b>{total_stars} ⭐</b>\n"
         f"К получению: <b>{esc(total_gram)} Gram</b>\n\n"
-        "Пришлите ваш TON-кошелёк (UQ... / EQ...):"
+        "Укажите адрес вашего TON-кошелька (UQ… / EQ…) для выдачи:"
     )
 
 
@@ -459,7 +490,7 @@ async def buy_wallet(message: Message, state: FSMContext):
     uid = str(user.id)
     wallet = (message.text or "").strip()
     if not TON_RE.match(wallet):
-        await message.answer("Неверный кошелёк (должен быть вида UQ... / EQ..., 48 символов). Пришлите ещё раз:")
+        await message.answer("⚠️ Некорректный адрес. TON-кошелёк начинается с UQ или EQ и содержит 48 символов.\nПришлите адрес ещё раз:")
         return
 
     w = data.get("waiting_wallet", {}).get(uid)
@@ -495,12 +526,12 @@ async def buy_wallet(message: Message, state: FSMContext):
     )
 
     text = (
-        f"🛒 <b>Заявка на покупку</b> #{app_id}\n"
-        f"От: {esc(user.full_name)} ({uname})\n"
-        f"ID: <code>{user.id}</code>\n"
-        f"Gram: <b>{esc(gram)}</b>\n"
-        f"Звёзды: {esc(stars)}\n"
-        f"Кошелёк: <code>{esc(wallet)}</code>"
+        f"🛒 <b>Заявка на покупку</b> · №{app_id}\n{LINE}\n"
+        f"👤 Клиент: {esc(user.full_name)} ({uname})\n"
+        f"🆔 ID: <code>{user.id}</code>\n"
+        f"💎 Объём: <b>{esc(gram)} Gram</b>\n"
+        f"⭐ Оплачено: <b>{esc(stars)}</b>\n"
+        f"👛 Кошелёк: <code>{esc(wallet)}</code>"
     )
     for aid in ADMIN_IDS:
         try:
@@ -508,7 +539,12 @@ async def buy_wallet(message: Message, state: FSMContext):
         except Exception as e:
             logger.warning("Не удалось уведомить админа %s: %s", aid, e)
 
-    await message.answer("✅ Заявка создана. Ожидайте выдачи Gram.", reply_markup=main_kb(user.id))
+    await message.answer(
+        f"✅ <b>Заявка оформлена</b>\n{LINE}\n"
+        f"Номер: <b>№{app_id}</b>\n"
+        "Gram будут выданы после проверки. Статус можно отслеживать в разделе «📋 Мои заявки».",
+        reply_markup=main_kb(user.id)
+    )
 
 
 # ====================== ПРОДАЖА ======================
@@ -518,10 +554,10 @@ async def sell_start(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(SellFSM.amount)
     await message.answer(
-        f"<b>💰 Продажа Gram</b>\n"
-        f"Мин: {esc(data['min_sell'])} Gram\n"
-        f"Курс: 1 ≈ {esc(data['stars_per_gram'])} ⭐\n\n"
-        "Сколько Gram продаёте?"
+        f"💰 <b>Продажа Gram</b>\n{LINE}\n"
+        f"📊 Курс: 1 Gram ≈ <b>{esc(data['stars_per_gram'])} ⭐</b>\n"
+        f"📉 Минимальный объём: <b>{esc(data['min_sell'])} Gram</b>\n\n"
+        "Укажите количество Gram, которое хотите продать:"
     )
 
 
@@ -532,14 +568,14 @@ async def sell_amount(message: Message, state: FSMContext):
         if not amount.is_finite():
             raise ValueError
     except Exception:
-        await message.answer("Введите число:")
+        await message.answer("⚠️ Введите числовое значение, например: 10 или 2.5")
         return
 
     if amount < Decimal(data["min_sell"]):
-        await message.answer(f"Минимум {data['min_sell']} Gram")
+        await message.answer(f"⚠️ Минимальный объём продажи — {data['min_sell']} Gram")
         return
     if amount > MAX_SELL_GRAM:
-        await message.answer("Слишком большое число. Введите реальную сумму:")
+        await message.answer("⚠️ Указана слишком большая сумма. Введите корректное значение:")
         return
 
     stars = int(amount * Decimal(data["stars_per_gram"]))
@@ -552,9 +588,13 @@ async def sell_amount(message: Message, state: FSMContext):
         pass
 
     text = (
-        f"Вы продаёте <b>{amount} Gram</b> ≈ <b>{stars} ⭐</b>\n\n"
-        f"➡️ Переведите <b>{amount} Gram</b> на аккаунт ниже\n"
-        f"и нажмите «Перевел»:"
+        f"📑 <b>Оформление продажи</b>\n{LINE}\n"
+        f"Объём: <b>{amount} Gram</b>\n"
+        f"К получению: <b>≈ {stars} ⭐</b>\n\n"
+        f"<b>Порядок действий:</b>\n"
+        f"1️⃣ Переведите <b>{amount} Gram</b> на аккаунт @{esc(ADMIN_USERNAME)}\n"
+        f"2️⃣ Нажмите «✅ Перевел» для подтверждения\n\n"
+        "После проверки перевода заявка будет исполнена."
     )
     await message.answer(text, reply_markup=sell_confirm_kb())
 
@@ -595,12 +635,12 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
     )
 
     text = (
-        f"💰 <b>Заявка на продажу</b> #{app_id}\n"
-        f"От: {esc(user.full_name)} ({uname})\n"
-        f"ID: <code>{user.id}</code>\n"
-        f"Gram: <b>{esc(d['amount'])}</b>\n"
-        f"Звёзды: ≈ {esc(d['stars'])}\n"
-        f"Статус: пользователь нажал «Перевел»"
+        f"💰 <b>Заявка на продажу</b> · №{app_id}\n{LINE}\n"
+        f"👤 Клиент: {esc(user.full_name)} ({uname})\n"
+        f"🆔 ID: <code>{user.id}</code>\n"
+        f"💎 Объём: <b>{esc(d['amount'])} Gram</b>\n"
+        f"⭐ К выплате: <b>≈ {esc(d['stars'])}</b>\n"
+        f"📌 Клиент подтвердил перевод"
     )
     for aid in ADMIN_IDS:
         try:
@@ -608,7 +648,13 @@ async def sell_done(callback: CallbackQuery, state: FSMContext):
         except Exception as e:
             logger.warning("Не удалось уведомить админа %s: %s", aid, e)
 
-    await replace_msg(callback, "✅ Заявка отправлена. Ожидайте проверки.", reply_markup=main_kb(user.id))
+    await replace_msg(
+        callback,
+        f"✅ <b>Заявка отправлена</b>\n{LINE}\n"
+        f"Номер: <b>№{app_id}</b>\n"
+        "Мы проверим перевод и уведомим вас о результате.",
+        reply_markup=main_kb(user.id)
+    )
     await callback.answer()
 
 
@@ -619,7 +665,7 @@ async def cancel_cb(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     drop_user_pending(callback.from_user.id)
     save(data)
-    await replace_msg(callback, "Отменено.")
+    await replace_msg(callback, "❌ Операция отменена.")
     await callback.answer("Отменено")
 
 
@@ -643,13 +689,17 @@ async def accept_app(callback: CallbackQuery):
     try:
         await bot.send_message(
             app["user_id"],
-            f"✅ Ваша заявка #{app_id} <b>выполнена</b>!\n\n"
-            "Напишите текст отзыва:"
+            f"✅ <b>Заявка №{app_id} выполнена</b>\n{LINE}\n"
+            "Благодарим за сотрудничество!\n\n"
+            "Будем признательны за отзыв — напишите его одним сообщением:"
         )
     except Exception as e:
         logger.warning("Не удалось уведомить пользователя %s: %s", app["user_id"], e)
 
-    await replace_msg(callback, callback.message.html_text + "\n\n✅ <b>ПРИНЯТО</b>")
+    try:
+        await callback.message.edit_text(callback.message.html_text + "\n\n✅ <b>ПРИНЯТО</b>")
+    except Exception:
+        pass
     await callback.answer("Принято")
 
 
@@ -668,11 +718,18 @@ async def reject_app(callback: CallbackQuery):
     save(data)
 
     try:
-        await bot.send_message(app["user_id"], f"❌ Заявка #{app_id} отклонена.")
+        await bot.send_message(
+            app["user_id"],
+            f"❌ <b>Заявка №{app_id} отклонена</b>\n{LINE}\n"
+            f"По вопросам обратитесь в поддержку: @{esc(SUPPORT_USERNAME)}"
+        )
     except Exception as e:
         logger.warning("Не удалось уведомить пользователя %s: %s", app["user_id"], e)
 
-    await replace_msg(callback, callback.message.html_text + "\n\n❌ <b>ОТКЛОНЕНО</b>")
+    try:
+        await callback.message.edit_text(callback.message.html_text + "\n\n❌ <b>ОТКЛОНЕНО</b>")
+    except Exception:
+        pass
     await callback.answer("Отклонено")
 
 
@@ -684,7 +741,7 @@ async def reject_app(callback: CallbackQuery):
 async def review_text(message: Message, state: FSMContext):
     text = (message.text or "").strip()
     if len(text) < 3:
-        await message.answer("Напишите чуть подробнее:")
+        await message.answer("✍️ Пожалуйста, опишите ваш опыт чуть подробнее:")
         return
     if len(text) > 1000:
         await message.answer("Слишком длинный отзыв (максимум 1000 символов). Сократите:")
@@ -696,7 +753,7 @@ async def review_text(message: Message, state: FSMContext):
         del data["waiting_review"][uid]
         save(data)
 
-    await message.answer("Спасибо! Оцените от 1 до 5 звёзд:", reply_markup=stars_kb())
+    await message.answer(f"⭐ <b>Оцените качество обслуживания</b>\n{LINE}\nВыберите оценку от 1 до 5:", reply_markup=stars_kb())
 
 
 @router.callback_query(F.data.regexp(r"^rate_[1-5]$"))
@@ -727,7 +784,7 @@ async def rate_review(callback: CallbackQuery, state: FSMContext):
                 found = True
                 break
         save(data)
-        await replace_msg(callback, "✅ Отзыв обновлён. Спасибо!" if found else "Отзыв не найден.")
+        await replace_msg(callback, f"✅ <b>Отзыв обновлён</b>\n{LINE}\nСпасибо за ваше мнение!" if found else "Отзыв не найден.")
         await callback.answer()
         return
 
@@ -745,7 +802,7 @@ async def rate_review(callback: CallbackQuery, state: FSMContext):
     data["reviews"] = data["reviews"][-50:]
     save(data)
 
-    await replace_msg(callback, "✅ Отзыв сохранён. Спасибо!")
+    await replace_msg(callback, f"✅ <b>Отзыв сохранён</b>\n{LINE}\nСпасибо за ваше мнение!")
     await callback.answer()
 
 
@@ -759,7 +816,7 @@ async def review_delete(callback: CallbackQuery):
         return
     data["reviews"] = new_list
     save(data)
-    await replace_msg(callback, "🗑 Отзыв удалён.")
+    await replace_msg(callback, "🗑 <b>Отзыв удалён</b>")
     await callback.answer("Удалено")
 
 
@@ -773,6 +830,7 @@ async def review_edit_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(ReviewEditFSM.text)
     await state.update_data(edit_review_id=rid, review_text=None)
     await callback.message.answer(
+        f"✏️ <b>Редактирование отзыва</b>\n{LINE}\n"
         f"Текущий текст:\n<i>{esc(review.get('text', ''))}</i>\n\n"
         "Напишите новый текст отзыва:"
     )
@@ -789,7 +847,7 @@ async def review_edit_text(message: Message, state: FSMContext):
         await message.answer("Слишком длинный отзыв (максимум 1000 символов). Сократите:")
         return
     await state.update_data(review_text=text)
-    await message.answer("Теперь выберите новую оценку:", reply_markup=stars_kb())
+    await message.answer(f"⭐ <b>Новая оценка</b>\n{LINE}\nВыберите оценку от 1 до 5:", reply_markup=stars_kb())
 
 
 # ====================== АДМИН ======================
@@ -801,11 +859,11 @@ async def admin_menu(message: Message, state: FSMContext):
     await state.clear()
     pending = sum(1 for a in data["apps"] if a["status"] == "pending")
     await message.answer(
-        f"<b>🛠 Админ-панель</b>\n"
-        f"Курс: {esc(data['stars_per_gram'])} ⭐\n"
-        f"Ожидают заявок: <b>{pending}</b>\n"
-        f"Пакетов: {len(data['packages'])}\n"
-        f"Отзывов: {len(data.get('reviews', []))}",
+        f"🛠 <b>Панель администратора</b>\n{LINE}\n"
+        f"📊 Курс: <b>{esc(data['stars_per_gram'])} ⭐</b> за 1 Gram\n"
+        f"📥 Заявок в ожидании: <b>{pending}</b>\n"
+        f"📦 Пакетов: <b>{len(data['packages'])}</b>\n"
+        f"⭐ Отзывов: <b>{len(data.get('reviews', []))}</b>",
         reply_markup=admin_kb()
     )
 
