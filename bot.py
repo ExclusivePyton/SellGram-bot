@@ -50,7 +50,7 @@ REQUIRED_CHANNEL = "@ExclusiveNFT"
 # Необязательно: прямая ссылка на канал В ФОРМАТЕ, который открывается в NyxGram.
 # Если указать, под названием канала появится кликабельная строка «Перейти в канал».
 CHANNEL_LINK = ""
-SUB_CACHE_TTL = 120   # сек: сколько помнить, что человек подписан
+SUB_CACHE_TTL = 5   # сек: проверка подписки при каждом действии (кэш только от повторных запросов подряд)
 
 # Свои (премиум) эмодзи. Формат:  "обычный эмодзи": "ID кастомного эмодзи",
 # Бот сам заменит указанный эмодзи во ВСЕХ своих сообщениях на премиум-версию.
@@ -420,6 +420,11 @@ async def is_subscribed(uid: int):
     try:
         m = await bot.get_chat_member(REQUIRED_CHANNEL, uid)
     except Exception as e:
+        em = str(e).lower()
+        if "user not found" in em or "participant" in em or "not a member" in em:
+            _sub_cache.pop(uid, None)
+            logger.info("Подписка: user=%s НЕ участник канала (%s)", uid, e)
+            return False
         logger.error("Не удалось проверить подписку %s на %s: %s", uid, REQUIRED_CHANNEL, e)
         if not _sub_error_reported:
             _sub_error_reported = True
@@ -439,8 +444,11 @@ async def is_subscribed(uid: int):
     ok = status in ("creator", "administrator", "member") or (
         status == "restricted" and bool(getattr(m, "is_member", False))
     )
+    logger.info("Подписка: user=%s status=%s ok=%s", uid, status, ok)
     if ok:
         _sub_cache[uid] = time.time() + SUB_CACHE_TTL
+    else:
+        _sub_cache.pop(uid, None)
     return ok
 
 
