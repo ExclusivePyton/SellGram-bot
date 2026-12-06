@@ -16,7 +16,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.methods import EditMessageText, SendMessage
 from aiogram.filters import Command, CommandStart, Filter, StateFilter, or_f
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -44,8 +46,22 @@ MAX_SELL_GRAM = Decimal("1000000")   # защита от абсурдных чи
 # Обязательная подписка. Бот должен быть АДМИНИСТРАТОРОМ этого канала,
 # иначе он не сможет проверять подписчиков.
 SUB_REQUIRED = True
-REQUIRED_CHANNEL = "@ExclusiveGroup"
+REQUIRED_CHANNEL = "@ExclusiveNFT"
+# Необязательно: прямая ссылка на канал В ФОРМАТЕ, который открывается в NyxGram.
+# Если указать, под названием канала появится кликабельная строка «Перейти в канал».
+CHANNEL_LINK = ""
 SUB_CACHE_TTL = 120   # сек: сколько помнить, что человек подписан
+
+# Свои (премиум) эмодзи. Формат:  "обычный эмодзи": "ID кастомного эмодзи",
+# Бот сам заменит указанный эмодзи во ВСЕХ своих сообщениях на премиум-версию.
+# ID можно узнать так: админ отправляет боту сообщение с нужным премиум-эмодзи —
+# бот ответит готовой строкой для вставки сюда.
+CUSTOM_EMOJI = {
+    # "💎": "5368324170671202286",
+    # "⭐": "5368324170671202287",
+}
+
+USER_REVIEWS_PER_PAGE = 10
 ADMIN_REVIEWS_PER_PAGE = 6
 # =======================================================
 
@@ -72,6 +88,7 @@ DEFAULT_DATA = {
     "bank_gram": "0",       # сколько Gram доступно для ПОКУПКИ клиентами
     "bank_stars": 0,        # сколько звёзд доступно для ВЫПЛАТ за продажу
     "users": {},            # все, кто писал боту (для рассылки)
+    "sell_promo": {"active": False, "rate": "", "note": ""},   # акция на скупку
     "pending_buys": {},     # payload -> {user_id, gram, stars, ...}
 }
 
@@ -84,6 +101,53 @@ bot = Bot(
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
+
+_TAG_RE = re.compile(r"(<[^>]*>)")
+_ce_pattern = None
+
+
+def apply_custom_emoji(text: str) -> str:
+    """Заменяет обычные эмодзи из CUSTOM_EMOJI на <tg-emoji> (вне тегов)."""
+    global _ce_pattern
+    if not CUSTOM_EMOJI or not text:
+        return text
+    if _ce_pattern is None:
+        keys = sorted(CUSTOM_EMOJI, key=len, reverse=True)
+        _ce_pattern = re.compile("|".join(re.escape(k) for k in keys))
+    out, inside = [], False
+    for part in _TAG_RE.split(text):
+        if part.startswith("<") and part.endswith(">"):
+            low = part.lower()
+            if low.startswith("<tg-emoji"):
+                inside = True
+            elif low.startswith("</tg-emoji"):
+                inside = False
+            out.append(part)
+        elif inside:
+            out.append(part)
+        else:
+            out.append(_ce_pattern.sub(
+                lambda m: f'<tg-emoji emoji-id="{CUSTOM_EMOJI[m.group(0)]}">{m.group(0)}</tg-emoji>',
+                part
+            ))
+    return "".join(out)
+
+
+class CustomEmojiMiddleware(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot, method):
+        if CUSTOM_EMOJI:
+            try:
+                if isinstance(method, (SendMessage, EditMessageText)) and isinstance(method.text, str):
+                    method.text = apply_custom_emoji(method.text)
+            except Exception:
+                logger.exception("Ошибка подстановки кастомных эмодзи")
+        return await make_request(bot, method)
+
+
+try:
+    bot.session.middleware(CustomEmojiMiddleware())
+except Exception as _e:
+    logger.warning("Не удалось подключить кастомные эмодзи: %s", _e)
 
 
 def save(d):
@@ -191,7 +255,7 @@ def fmt_gram(x) -> str:
 def max_sell_gram() -> Decimal:
     """Максимум Gram, который можно принять сейчас (по звёздам в банке)."""
     try:
-        rate = Decimal(str(data["stars_per_gram"]))
+        rate = sell_rate()
         if rate <= 0:
             return Decimal(0)
         return (Decimal(bank_stars()) / rate).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
@@ -213,6 +277,102 @@ def register_user(user):
     elif u.get("blocked"):
         u["blocked"] = False
         save(data)
+
+
+def base_rate() -> Decimal:
+    return Decimal(str(data["stars_per_gram"]))
+
+
+def sell_promo_active() -> bool:
+    p = data.get("sell_promo") or {}
+    try:
+        return bool(p.get("active")) and Decimal(str(p.get("rate"))) > 0
+    except Exception:
+        return False
+
+
+def sell_rate() -> Decimal:
+    """Курс скупки: акционный, если акция включена, иначе обычный."""
+    if sell_promo_active():
+        return Decimal(str(data["sell_promo"]["rate"]))
+    return base_rate()
+
+
+def sell_rate_block() -> str:
+    if sell_promo_active():
+        pr, br = sell_rate(), base_rate()
+        pct = ""
+        if br > 0 and pr > br:
+            pct = f" (+{((pr - br) / br * 100).quantize(Decimal('0.1'))}%)"
+        note = (data["sell_promo"].get("note") or "").strip()
+        s = (
+            "🔥 <b>АКЦИЯ НА СКУПКУ</b>\n"
+            f"💎 Курс: 1 Gram = <b>{fmt_gram(pr)} ⭐</b> вместо <s>{fmt_gram(br)} ⭐</s>{pct}\n"
+        )
+        if note:
+            s += f"📝 {esc(note)}\n"
+        return s
+    return f"📊 Курс: 1 Gram ≈ <b>{fmt_gram(base_rate())} ⭐</b>\n"
+
+
+def pkg_promo(p):
+    """(старая цена, выгода в ⭐, выгода в %) или None, если акции нет."""
+    try:
+        old = int(p.get("old_stars") or 0)
+        stars = int(p["stars"])
+    except Exception:
+        return None
+    if old > stars > 0:
+        save_ = old - stars
+        return old, save_, round(save_ * 100 / old)
+    return None
+
+
+def pkg_promo_line(p) -> str:
+    pr = pkg_promo(p)
+    if not pr:
+        return ""
+    old, save_, pct = pr
+    s = f"🔥 <b>Акция:</b> <s>{old} ⭐</s> → <b>{p['stars']} ⭐</b>, выгода <b>{save_} ⭐ (−{pct}%)</b>\n"
+    note = (p.get("promo_note") or "").strip()
+    if note:
+        s += f"📝 {esc(note)}\n"
+    return s
+
+
+def buy_promo_items() -> list:
+    out = []
+    for p in data["packages"].values():
+        if pkg_promo(p):
+            out.append(f"💎 <b>{esc(p['gram'])} Gram</b>\n{pkg_promo_line(p)}")
+    return out
+
+
+def buy_promo_block() -> str:
+    items = buy_promo_items()
+    return ("🔥 <b>Акционные предложения</b>\n" + "\n".join(items) + "\n") if items else ""
+
+
+def promo_hint() -> str:
+    if buy_promo_items() or sell_promo_active():
+        return "🔥 <b>Действуют акции!</b> Подробности — в разделах «Купить» и «Продать».\n\n"
+    return ""
+
+
+def promo_announcement() -> str:
+    parts = []
+    bi = buy_promo_items()
+    if bi:
+        parts.append("🛒 <b>Покупка Gram</b>\n" + "\n".join(bi))
+    if sell_promo_active():
+        parts.append("💰 <b>Продажа Gram</b>\n" + sell_rate_block())
+    if not parts:
+        return ""
+    return (
+        f"🔥 <b>Акции NyxGram Exchange</b>\n{LINE}\n\n"
+        + "\n".join(parts)
+        + "\nУспейте воспользоваться — разделы «🛒 Купить Gram» и «💰 Продать Gram» в меню бота."
+    )
 
 
 def short(text: str, limit: int) -> str:
@@ -288,7 +448,9 @@ def sub_prompt():
     text = (
         f"🔒 <b>Доступ ограничен</b>\n{LINE}\n"
         "Для использования бота необходимо подписаться на наш канал:\n\n"
-        f"📢 <b>{esc(REQUIRED_CHANNEL)}</b>\n\n"
+        f"📢 Канал: {esc(REQUIRED_CHANNEL)}\n"
+        + (f'🔗 <a href="{esc(CHANNEL_LINK)}">Перейти в канал</a>\n' if CHANNEL_LINK else "")
+        + "\n"
         "После подписки нажмите «✅ Проверить подписку»."
     )
     b = InlineKeyboardBuilder()
@@ -347,10 +509,10 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
 
 def admin_kb() -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
-    b.row(KeyboardButton(text="⭐ Баланс"), KeyboardButton(text="📥 Заявки"))
-    b.row(KeyboardButton(text="🏦 Банк"), KeyboardButton(text="💱 Сменить курс"))
-    b.row(KeyboardButton(text="📦 Пакеты"), KeyboardButton(text="📢 Рассылка"))
-    b.row(KeyboardButton(text="🗑 Удалить отзывы"), KeyboardButton(text="🆔 Мой ID"))
+    b.row(KeyboardButton(text="📥 Заявки"), KeyboardButton(text="🏦 Банк"))
+    b.row(KeyboardButton(text="💱 Сменить курс"), KeyboardButton(text="📦 Пакеты"))
+    b.row(KeyboardButton(text="🔥 Акции"), KeyboardButton(text="📢 Рассылка"))
+    b.row(KeyboardButton(text="🗑 Удалить отзывы"))
     b.row(KeyboardButton(text="« Назад"))
     return b.as_markup(resize_keyboard=True)
 
@@ -363,7 +525,13 @@ def packages_kb():
             available = Decimal(str(p["gram"])) <= bg
         except Exception:
             available = False
-        label = f"{p['gram']} Gram — {p['stars']} ⭐" if available else f"🔒 {p['gram']} Gram — нет в наличии"
+        pr = pkg_promo(p)
+        if not available:
+            label = f"🔒 {p['gram']} Gram — нет в наличии"
+        elif pr:
+            label = f"🔥 {p['gram']} Gram — {p['stars']} ⭐ (−{pr[2]}%)"
+        else:
+            label = f"{p['gram']} Gram — {p['stars']} ⭐"
         b.row(InlineKeyboardButton(text=label, callback_data=f"pkg_{key}"))
     b.row(InlineKeyboardButton(text="« Отмена", callback_data="cancel"))
     return b.as_markup()
@@ -372,10 +540,10 @@ def packages_kb():
 def packages_admin_kb():
     b = InlineKeyboardBuilder()
     for key, p in data["packages"].items():
-        b.row(InlineKeyboardButton(
-            text=f"❌ {key}: {p['gram']}g / {p['stars']}⭐",
-            callback_data=f"delpack_{key}"
-        ))
+        b.row(
+            InlineKeyboardButton(text=f"❌ {key}: {p['gram']}g / {p['stars']}⭐", callback_data=f"delpack_{key}"),
+            InlineKeyboardButton(text="🔥" if pkg_promo(p) else "🏷", callback_data=f"promopack_{key}")
+        )
     b.row(InlineKeyboardButton(text="➕ Добавить пакет", callback_data="addpack"))
     b.row(InlineKeyboardButton(text="« Назад", callback_data="admin_back"))
     return b.as_markup()
@@ -417,6 +585,12 @@ class AdminFSM(StatesGroup):
     bank_gram = State()
     bank_stars = State()
     broadcast = State()
+    bank_add_gram = State()
+    bank_add_stars = State()
+    pack_old = State()
+    pack_note = State()
+    sellpromo_rate = State()
+    sellpromo_note = State()
 
 
 class ReviewEditFSM(StatesGroup):
@@ -432,6 +606,7 @@ async def cmd_start(message: Message, state: FSMContext):
         f"💎 <b>NyxGram Exchange</b>\n{LINE}\n"
         "Надёжный обмен Gram на Telegram Stars.\n\n"
         f"📊 <b>Актуальный курс</b>\n1 Gram ≈ <b>{esc(data['stars_per_gram'])} ⭐</b>\n\n"
+        f"{promo_hint()}"
         "Выберите нужный раздел в меню ниже.",
         reply_markup=main_kb(message.from_user.id)
     )
@@ -491,50 +666,79 @@ async def my_apps(message: Message):
 
 # ---------- Отзывы (одним сообщением) ----------
 
-def build_reviews_view(viewer_id: int):
-    """Возвращает (text, markup) — все последние отзывы в одном сообщении."""
-    reviews = list(reversed(data.get("reviews", [])[-15:]))  # новые сверху
-    if not reviews:
+def build_reviews_view(viewer_id: int, page: int = 0):
+    """Возвращает (text, markup): одна страница отзывов (по 10 штук)."""
+    all_reviews = list(reversed(data.get("reviews", [])))  # новые сверху
+    if not all_reviews:
         return f"⭐ <b>Отзывы клиентов</b>\n{LINE}\nОтзывов пока нет. Станьте первым!", None
 
-    header = f"⭐ <b>Отзывы клиентов</b>\n{LINE}\n"
-    blocks = []
-    total = len(header)
-    for i, r in enumerate(reviews, 1):
-        try:
-            stars = "⭐" * max(1, min(5, int(r.get("stars", 5))))
-        except Exception:
-            stars = "⭐"
-        line = f"<b>{i}.</b> {stars} <b>{esc(r.get('name', 'Аноним'))}</b>"
-        if r.get("date"):
-            line += f" <i>({esc(r['date'])})</i>"
-        line += f"\n{esc(short(r.get('text', ''), 200))}"
-        # лимит Telegram — 4096 символов
-        if total + len(line) + 2 > 3900:
-            break
-        blocks.append(line)
-        total += len(line) + 2
+    per = USER_REVIEWS_PER_PAGE
+    pages = max(1, (len(all_reviews) + per - 1) // per)
+    page = max(0, min(page, pages - 1))
+    chunk = all_reviews[page * per:(page + 1) * per]
 
-    reviews = reviews[:len(blocks)]
-    text = header + "\n" + "\n\n".join(blocks)
+    header = f"⭐ <b>Отзывы клиентов</b> · стр. {page + 1}/{pages}\n{LINE}\n"
+
+    def render(limit):
+        blocks = []
+        for idx, r in enumerate(chunk, 1):
+            n = page * per + idx
+            try:
+                stars = "⭐" * max(1, min(5, int(r.get("stars", 5))))
+            except Exception:
+                stars = "⭐"
+            line = f"<b>{n}.</b> {stars} <b>{esc(r.get('name', 'Аноним'))}</b>"
+            if r.get("date"):
+                line += f" <i>({esc(r['date'])})</i>"
+            line += f"\n{esc(short(r.get('text', ''), limit))}"
+            blocks.append(line)
+        return header + "\n" + "\n\n".join(blocks)
+
+    # лимит Telegram — 4096 символов: при необходимости сокращаем тексты
+    text = render(200)
+    for lim in (140, 90, 50):
+        if len(text) <= 3900:
+            break
+        text = render(lim)
 
     b = InlineKeyboardBuilder()
-    has_own = False
-    for i, r in enumerate(reviews, 1):
+    for idx, r in enumerate(chunk, 1):
+        n = page * per + idx
         rid = r.get("id")
         if rid and r.get("user_id") == viewer_id:
-            has_own = True
             b.row(
-                InlineKeyboardButton(text=f"✏️ Изменить №{i}", callback_data=f"redit_{rid}"),
-                InlineKeyboardButton(text=f"🗑 Удалить №{i}", callback_data=f"rdel_{rid}")
+                InlineKeyboardButton(text=f"✏️ Изменить №{n}", callback_data=f"redit_{rid}"),
+                InlineKeyboardButton(text=f"🗑 Удалить №{n}", callback_data=f"rdel_{rid}")
             )
-    return text, (b.as_markup() if has_own else None)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"rpage_{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"rpage_{page + 1}"))
+    if nav:
+        b.row(*nav)
+    markup = b.as_markup()
+    return text, (markup if markup.inline_keyboard else None)
 
 
 @router.message(F.text == "⭐ Отзывы")
 async def show_reviews(message: Message):
-    text, kb = build_reviews_view(message.from_user.id)
+    text, kb = build_reviews_view(message.from_user.id, 0)
     await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("rpage_"))
+async def reviews_page(callback: CallbackQuery):
+    try:
+        page = int(callback.data[6:])
+    except ValueError:
+        page = 0
+    text, kb = build_reviews_view(callback.from_user.id, page)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer()
 
 
 @router.message(F.text == "« Назад")
@@ -562,6 +766,7 @@ async def buy_start(message: Message, state: FSMContext):
     await message.answer(
         f"🛒 <b>Покупка Gram</b>\n{LINE}\n"
         f"📦 В наличии: <b>{fmt_gram(bg)} Gram</b>\n\n"
+        f"{buy_promo_block()}"
         "Выберите подходящий пакет.\n"
         "Оплата производится в Telegram Stars ⭐",
         reply_markup=packages_kb()
@@ -622,7 +827,8 @@ async def buy_choose_pkg(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer(
             f"🧾 <b>Счёт на оплату</b>\n{LINE}\n"
             f"Пакет: <b>{esc(gram)} Gram</b>\n"
-            f"Стоимость: <b>{stars} ⭐</b>\n\n"
+            f"Стоимость: <b>{stars} ⭐</b>\n"
+            f"{pkg_promo_line(pkg)}\n"
             "Оплатите счёт выше ⬆️\n"
             "После оплаты бот запросит адрес вашего TON-кошелька."
         )
@@ -774,7 +980,7 @@ async def sell_start(message: Message, state: FSMContext):
     await state.set_state(SellFSM.amount)
     await message.answer(
         f"💰 <b>Продажа Gram</b>\n{LINE}\n"
-        f"📊 Курс: 1 Gram ≈ <b>{esc(data['stars_per_gram'])} ⭐</b>\n"
+        f"{sell_rate_block()}"
         f"📉 Минимальный объём: <b>{esc(data['min_sell'])} Gram</b>\n"
         f"📈 Максимальный объём сейчас: <b>{fmt_gram(max_g)} Gram</b>\n\n"
         "Укажите количество Gram, которое хотите продать:"
@@ -798,7 +1004,7 @@ async def sell_amount(message: Message, state: FSMContext):
         await message.answer("⚠️ Указана слишком большая сумма. Введите корректное значение:")
         return
 
-    stars = int(amount * Decimal(data["stars_per_gram"]))
+    stars = int(amount * sell_rate())
     if stars > bank_stars():
         await message.answer(
             f"⚠️ <b>Превышен лимит приёма</b>\n{LINE}\n"
@@ -1048,7 +1254,7 @@ async def rate_review(callback: CallbackQuery, state: FSMContext):
         "date": datetime.now().strftime("%d.%m.%Y %H:%M")
     }
     data.setdefault("reviews", []).append(review)
-    data["reviews"] = data["reviews"][-50:]
+    data["reviews"] = data["reviews"][-500:]
     save(data)
 
     await replace_msg(callback, f"✅ <b>Отзыв сохранён</b>\n{LINE}\nСпасибо за ваше мнение!")
@@ -1119,29 +1325,6 @@ async def admin_menu(message: Message, state: FSMContext):
     )
 
 
-@router.message(F.text == "⭐ Баланс")
-async def admin_balance(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    await state.clear()
-    try:
-        if hasattr(bot, "get_my_star_balance"):
-            res = await bot.get_my_star_balance()
-            amount = getattr(res, "amount", res)
-        else:
-            from aiogram.methods.base import TelegramMethod
-
-            class GetMyStarBalance(TelegramMethod[dict]):
-                __api_method__ = "getMyStarBalance"
-                __returning__ = dict
-
-            result = await bot(GetMyStarBalance())
-            amount = result.get("amount") or (result.get("result") or {}).get("amount") or "?"
-        await message.answer(f"⭐ Баланс бота: <b>{esc(amount)}</b>")
-    except Exception as e:
-        await message.answer(f"Ошибка баланса:\n<code>{esc(e)}</code>")
-
-
 @router.message(F.text == "📥 Заявки")
 async def admin_pending(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -1193,14 +1376,6 @@ async def admin_rate_set(message: Message, state: FSMContext):
     save(data)
     await state.clear()
     await message.answer(f"✅ Курс: 1 Gram = <b>{rate}</b> ⭐", reply_markup=admin_kb())
-
-
-@router.message(F.text == "🆔 Мой ID")
-async def admin_myid(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    await state.clear()
-    await message.answer(f"Твой ID:\n<code>{message.from_user.id}</code>")
 
 
 # ---------- Админ: удаление любых отзывов ----------
@@ -1313,7 +1488,7 @@ async def admin_packages(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "<b>📦 Управление пакетами</b>\n"
-        "Нажмите на пакет чтобы удалить, или добавьте новый:",
+        "❌ — удалить пакет, 🔥 / 🏷 — настроить акцию, либо добавьте новый:",
         reply_markup=packages_admin_kb()
     )
 
@@ -1345,6 +1520,7 @@ async def add_pack_start(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(AdminFSM.pack_key)
+    await state.update_data(edit_key=None)
     await callback.message.answer(
         "Введите ключ пакета (латиницей, например <code>buy_25</code>):"
     )
@@ -1394,17 +1570,116 @@ async def add_pack_stars(message: Message, state: FSMContext):
         await message.answer("Введите целое положительное число:")
         return
 
+    await state.update_data(new_stars=stars)
+    await state.set_state(AdminFSM.pack_old)
+    await message.answer(
+        f"🔥 <b>Акция</b>\n{LINE}\n"
+        f"Цена пакета: <b>{stars} ⭐</b>\n\n"
+        "Если пакет акционный, введите <b>прежнюю цену</b> в ⭐ (она будет зачёркнута, "
+        "а выгода посчитается автоматически).\n"
+        "Если акции нет — отправьте 0:"
+    )
+
+
+async def finish_package(message: Message, state: FSMContext, old: int, note: str):
     d = await state.get_data()
-    key = d["new_key"]
-    gram = d["new_gram"]
-    data["packages"][key] = {"gram": gram, "stars": stars}
+    edit_key = d.get("edit_key")
+    if edit_key:
+        pkg = data["packages"].get(edit_key)
+        if not pkg:
+            await state.clear()
+            await message.answer("Пакет не найден.", reply_markup=admin_kb())
+            return
+        key = edit_key
+    else:
+        key = d["new_key"]
+        pkg = {"gram": d["new_gram"], "stars": int(d["new_stars"])}
+        data["packages"][key] = pkg
+
+    if old:
+        pkg["old_stars"] = old
+        pkg["promo_note"] = note
+    else:
+        pkg.pop("old_stars", None)
+        pkg.pop("promo_note", None)
     save(data)
     await state.clear()
 
+    text = f"✅ <b>Пакет сохранён</b>\n{LINE}\n<code>{esc(key)}</code> → {esc(pkg['gram'])} Gram за {pkg['stars']} ⭐\n"
+    text += pkg_promo_line(pkg)
+    if old:
+        text += "\nРазослать клиентам об акции можно в разделе «🔥 Акции»."
+    await message.answer(text, reply_markup=admin_kb())
+
+
+@router.message(AdminFSM.pack_old, F.text)
+async def pack_old_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        old = int(message.text.strip())
+        if old < 0:
+            raise ValueError
+    except Exception:
+        await message.answer("Введите целое число (0 — без акции):")
+        return
+
+    d = await state.get_data()
+    if d.get("edit_key"):
+        pkg = data["packages"].get(d["edit_key"])
+        if not pkg:
+            await state.clear()
+            await message.answer("Пакет не найден.", reply_markup=admin_kb())
+            return
+        cur = int(pkg["stars"])
+    else:
+        cur = int(d["new_stars"])
+
+    if old == 0:
+        await finish_package(message, state, 0, "")
+        return
+    if old <= cur:
+        await message.answer(f"⚠️ Прежняя цена должна быть выше текущей ({cur} ⭐). Введите ещё раз (0 — без акции):")
+        return
+
+    await state.update_data(new_old=old)
+    await state.set_state(AdminFSM.pack_note)
     await message.answer(
-        f"✅ Пакет добавлен:\n<code>{esc(key)}</code> → {esc(gram)} Gram за {stars} ⭐",
-        reply_markup=admin_kb()
+        "Введите короткое описание акции (например «Только до воскресенья»)\n"
+        "или отправьте «-», чтобы пропустить:"
     )
+
+
+@router.message(AdminFSM.pack_note, F.text)
+async def pack_note_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    note = message.text.strip()
+    if note == "-":
+        note = ""
+    d = await state.get_data()
+    await finish_package(message, state, int(d.get("new_old", 0)), short(note, 150))
+
+
+@router.callback_query(F.data.startswith("promopack_"))
+async def promo_pack_edit(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    key = callback.data[len("promopack_"):]
+    pkg = data["packages"].get(key)
+    if not pkg:
+        await callback.answer("Пакет не найден", show_alert=True)
+        return
+    await state.set_state(AdminFSM.pack_old)
+    await state.update_data(edit_key=key)
+    await callback.message.answer(
+        f"🔥 <b>Акция для пакета {esc(pkg['gram'])} Gram</b>\n{LINE}\n"
+        f"Текущая цена: <b>{pkg['stars']} ⭐</b>\n\n"
+        "Введите <b>прежнюю цену</b> в ⭐ (она будет зачёркнута).\n"
+        "Отправьте 0, чтобы снять акцию:"
+    )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "admin_back")
@@ -1430,12 +1705,16 @@ def bank_view():
         f"📈 Можно принять сейчас: <b>{fmt_gram(max_sell_gram())} Gram</b>\n\n"
         "Покупка списывает Gram из банка, продажа резервирует звёзды "
         "(при отклонении заявки резерв возвращается).\n"
-        "Выберите, что изменить:"
+        "➕ Пополнение — клиентам автоматически уйдёт уведомление.\n✏️ Задать — ручная правка без уведомления."
     )
     b = InlineKeyboardBuilder()
     b.row(
-        InlineKeyboardButton(text="✏️ Gram", callback_data="bank_gram"),
-        InlineKeyboardButton(text="✏️ Звёзды", callback_data="bank_stars")
+        InlineKeyboardButton(text="➕ Пополнить Gram", callback_data="bankadd_gram"),
+        InlineKeyboardButton(text="➕ Пополнить звёзды", callback_data="bankadd_stars")
+    )
+    b.row(
+        InlineKeyboardButton(text="✏️ Задать Gram", callback_data="bank_gram"),
+        InlineKeyboardButton(text="✏️ Задать звёзды", callback_data="bank_stars")
     )
     return text, b.as_markup()
 
@@ -1503,6 +1782,198 @@ async def admin_bank_stars_set(message: Message, state: FSMContext):
     await state.clear()
     text, kb = bank_view()
     await message.answer("✅ Банк звёзд обновлён.\n\n" + text, reply_markup=kb)
+
+
+@router.callback_query(F.data.in_({"bankadd_gram", "bankadd_stars"}))
+async def admin_bank_add_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if callback.data == "bankadd_gram":
+        await state.set_state(AdminFSM.bank_add_gram)
+        await callback.message.answer(
+            f"Сейчас в банке: <b>{fmt_gram(bank_gram())} Gram</b>\n"
+            "На сколько Gram пополнить? (например 5):"
+        )
+    else:
+        await state.set_state(AdminFSM.bank_add_stars)
+        await callback.message.answer(
+            f"Сейчас в банке: <b>{bank_stars()} ⭐</b>\n"
+            "На сколько звёзд пополнить? (например 500):"
+        )
+    await callback.answer()
+
+
+@router.message(AdminFSM.bank_add_gram, F.text)
+async def admin_bank_add_gram(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        v = Decimal(message.text.replace(",", ".").strip())
+        if not v.is_finite() or v <= 0 or v > Decimal("1000000000"):
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Введите положительное число, например: 5 или 2.5")
+        return
+    new = bank_gram() + v
+    data["bank_gram"] = str(new)
+    save(data)
+    await state.clear()
+    text, kb = bank_view()
+    await message.answer("✅ Банк Gram пополнен, уведомление клиентам отправляется.\n\n" + text, reply_markup=kb)
+    start_broadcast(
+        message.from_user.id,
+        f"🏦 <b>Банк пополнен</b>\n{LINE}\n"
+        f"💎 Gram: <b>+{fmt_gram(v)}</b>\n"
+        f"📦 Общий банк: <b>{fmt_gram(new)} Gram</b>\n\n"
+        "Пакеты доступны в разделе «🛒 Купить Gram»."
+    )
+
+
+@router.message(AdminFSM.bank_add_stars, F.text)
+async def admin_bank_add_stars(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        v = int(message.text.strip())
+        if v <= 0 or v > 1_000_000_000:
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Введите целое положительное число, например: 500")
+        return
+    new = bank_stars() + v
+    data["bank_stars"] = new
+    save(data)
+    await state.clear()
+    text, kb = bank_view()
+    await message.answer("✅ Банк звёзд пополнен, уведомление клиентам отправляется.\n\n" + text, reply_markup=kb)
+    start_broadcast(
+        message.from_user.id,
+        f"🏦 <b>Банк пополнен</b>\n{LINE}\n"
+        f"⭐ Звёзды: <b>+{v}</b>\n"
+        f"📦 Общий банк звёзд: <b>{new} ⭐</b>\n"
+        f"📈 Принимаем до <b>{fmt_gram(max_sell_gram())} Gram</b>\n\n"
+        "Продажа доступна в разделе «💰 Продать Gram»."
+    )
+
+
+# ---------- Админ: акции ----------
+
+def promo_menu_view():
+    items = buy_promo_items()
+    text = f"🔥 <b>Акции</b>\n{LINE}\n\n🛒 <b>Акционные пакеты</b>\n"
+    text += ("\n".join(items) if items else "Нет акционных пакетов.\n")
+    text += "\n💰 <b>Акция на скупку</b>\n"
+    if sell_promo_active():
+        text += sell_rate_block()
+    else:
+        text += f"Выключена. Обычный курс: {fmt_gram(base_rate())} ⭐ за 1 Gram.\n"
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="📦 Акционные пакеты", callback_data="promo_packs"))
+    b.row(InlineKeyboardButton(text="💰 Настроить скупку по акции", callback_data="sellpromo_set"))
+    if sell_promo_active():
+        b.row(InlineKeyboardButton(text="⛔ Выключить акцию скупки", callback_data="sellpromo_off"))
+    b.row(InlineKeyboardButton(text="📢 Разослать об акциях", callback_data="promo_announce"))
+    return text, b.as_markup()
+
+
+@router.message(F.text == "🔥 Акции")
+async def admin_promos(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    text, kb = promo_menu_view()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "promo_packs")
+async def promo_packs_cb(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.message.answer(
+        "<b>📦 Управление пакетами</b>\n"
+        "❌ — удалить пакет, 🔥 / 🏷 — настроить акцию, либо добавьте новый:",
+        reply_markup=packages_admin_kb()
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sellpromo_set")
+async def sellpromo_set(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminFSM.sellpromo_rate)
+    await callback.message.answer(
+        f"💰 <b>Акция на скупку</b>\n{LINE}\n"
+        f"Обычный курс: <b>{fmt_gram(base_rate())} ⭐</b> за 1 Gram.\n\n"
+        "Введите акционный курс (⭐ за 1 Gram), например 17:"
+    )
+    await callback.answer()
+
+
+@router.message(AdminFSM.sellpromo_rate, F.text)
+async def sellpromo_rate_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        rate = Decimal(message.text.replace(",", ".").strip())
+        if not rate.is_finite() or rate <= 0 or rate > Decimal("100000"):
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Введите положительное число, например: 17 или 16.5")
+        return
+    await state.update_data(sp_rate=str(rate))
+    await state.set_state(AdminFSM.sellpromo_note)
+    await message.answer(
+        "Введите короткое описание акции (например «Повышенный курс до воскресенья»)\n"
+        "или отправьте «-», чтобы пропустить:"
+    )
+
+
+@router.message(AdminFSM.sellpromo_note, F.text)
+async def sellpromo_note_set(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    note = message.text.strip()
+    if note == "-":
+        note = ""
+    d = await state.get_data()
+    data["sell_promo"] = {"active": True, "rate": d["sp_rate"], "note": short(note, 150)}
+    save(data)
+    await state.clear()
+    text, kb = promo_menu_view()
+    await message.answer("✅ Акция на скупку включена.\n\n" + text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "sellpromo_off")
+async def sellpromo_off(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    sp = data.setdefault("sell_promo", {})
+    sp["active"] = False
+    save(data)
+    text, kb = promo_menu_view()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer("Акция на скупку выключена")
+
+
+@router.callback_query(F.data == "promo_announce")
+async def promo_announce(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text = promo_announcement()
+    if not text:
+        await callback.answer("Сейчас нет активных акций", show_alert=True)
+        return
+    start_broadcast(callback.from_user.id, text)
+    await callback.answer("Рассылка запущена", show_alert=True)
 
 
 # ---------- Админ: рассылка ----------
@@ -1595,6 +2066,13 @@ async def run_broadcast(admin_id: int, chat_id: int, msg_id: int, html_text):
         pass
 
 
+def start_broadcast(admin_id: int, html_text: str):
+    """Запускает рассылку готового HTML-текста всем пользователям в фоне."""
+    task = asyncio.create_task(run_broadcast(admin_id, 0, 0, html_text))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
 @router.callback_query(F.data == "bc_go")
 async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -1631,6 +2109,27 @@ async def check_sub(callback: CallbackQuery):
         reply_markup=main_kb(uid)
     )
     await callback.answer()
+
+
+# ---------- Помощник: узнать ID премиум-эмодзи (только админ) ----------
+# Должен быть последним обработчиком сообщений.
+
+@router.message(F.entities)
+async def emoji_id_helper(message: Message):
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    lines = []
+    for e in message.entities or []:
+        if e.type == "custom_emoji" and e.custom_emoji_id:
+            char = e.extract_from(message.text or "")
+            lines.append(f'"{char}": "{e.custom_emoji_id}",')
+    if not lines:
+        return
+    await message.answer(
+        f"🧩 <b>ID премиум-эмодзи</b>\n{LINE}\n"
+        "Вставьте эти строки в <code>CUSTOM_EMOJI</code> в начале файла бота:\n\n"
+        f"<code>{esc(chr(10).join(lines))}</code>"
+    )
 
 
 # ====================== ЗАПУСК ======================
