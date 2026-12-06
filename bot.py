@@ -62,6 +62,7 @@ CUSTOM_EMOJI = {
 }
 
 USER_REVIEWS_PER_PAGE = 10
+DONATE_MIN = 1   # минимум 1 ⭐ (меньше платёж невозможен)
 ADMIN_REVIEWS_PER_PAGE = 6
 # =======================================================
 
@@ -88,6 +89,8 @@ DEFAULT_DATA = {
     "bank_gram": "0",       # сколько Gram доступно для ПОКУПКИ клиентами
     "bank_stars": 0,        # сколько звёзд доступно для ВЫПЛАТ за продажу
     "users": {},            # все, кто писал боту (для рассылки)
+    "donations": [],        # пожертвования (для топа)
+    "pending_donates": {},  # выставленные, но неоплаченные счета на пожертвование
     "sell_promo": {"active": False, "rate": "", "note": ""},   # акция на скупку
     "pending_buys": {},     # payload -> {user_id, gram, stars, ...}
 }
@@ -274,9 +277,16 @@ def register_user(user):
             "joined": datetime.now().strftime("%d.%m.%Y %H:%M"),
         }
         save(data)
-    elif u.get("blocked"):
-        u["blocked"] = False
-        save(data)
+    else:
+        changed = False
+        if u.get("blocked"):
+            u["blocked"] = False
+            changed = True
+        if (user.username or "") != u.get("username", ""):
+            u["username"] = user.username or ""
+            changed = True
+        if changed:
+            save(data)
 
 
 def base_rate() -> Decimal:
@@ -373,6 +383,14 @@ def promo_announcement() -> str:
         + "\n".join(parts)
         + "\nУспейте воспользоваться — разделы «🛒 Купить Gram» и «💰 Продать Gram» в меню бота."
     )
+
+
+def review_uname(r) -> str:
+    """' @username' автора отзыва (берём из отзыва, а если там нет — из базы пользователей)."""
+    u = (r.get("username") or "").strip()
+    if not u:
+        u = ((data.get("users", {}).get(str(r.get("user_id"))) or {}).get("username") or "").strip()
+    return f" @{esc(u)}" if u else ""
 
 
 def short(text: str, limit: int) -> str:
@@ -509,6 +527,7 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="🛒 Купить Gram"), KeyboardButton(text="💰 Продать Gram"))
     b.row(KeyboardButton(text="📋 Мои заявки"), KeyboardButton(text="⭐ Отзывы"))
+    b.row(KeyboardButton(text="💝 Пожертвовать"), KeyboardButton(text="🏆 Топ донатов"))
     b.row(KeyboardButton(text="🆘 Поддержка"))
     if is_admin(uid):
         b.row(KeyboardButton(text="🛠 Админ"))
@@ -605,6 +624,10 @@ class ReviewEditFSM(StatesGroup):
     text = State()
 
 
+class DonateFSM(StatesGroup):
+    amount = State()
+
+
 # ====================== ОСНОВНЫЕ ======================
 
 @router.message(CommandStart())
@@ -695,7 +718,7 @@ def build_reviews_view(viewer_id: int, page: int = 0):
                 stars = "⭐" * max(1, min(5, int(r.get("stars", 5))))
             except Exception:
                 stars = "⭐"
-            line = f"<b>{n}.</b> {stars} <b>{esc(r.get('name', 'Аноним'))}</b>"
+            line = f"<b>{n}.</b> {stars} <b>{esc(r.get('name', 'Аноним'))}</b>{review_uname(r)}"
             if r.get("date"):
                 line += f" <i>({esc(r['date'])})</i>"
             line += f"\n{esc(short(r.get('text', ''), limit))}"
@@ -865,6 +888,9 @@ async def pre_checkout(q: PreCheckoutQuery):
         if not enough:
             await q.answer(ok=False, error_message="Gram в наличии закончились. Попробуйте позже.")
             return
+    if p.startswith("d_") and p not in data.get("pending_donates", {}):
+        await q.answer(ok=False, error_message="Счёт устарел. Создайте пожертвование заново.")
+        return
     await q.answer(ok=True)
 
 
@@ -873,6 +899,11 @@ async def on_payment(message: Message, state: FSMContext):
     """Срабатывает ТОЛЬКО после реальной оплаты звёзд"""
     pay = message.successful_payment
     uid = str(message.from_user.id)
+
+    # пожертвование — отдельная ветка
+    if (pay.invoice_payload or "").startswith("d_"):
+        await handle_donation_payment(message, pay)
+        return
 
     pb = data.setdefault("pending_buys", {})
     pending = pb.pop(pay.invoice_payload, None) or pb.pop(uid, None) or {}
@@ -1407,7 +1438,7 @@ def build_admin_reviews_view(page: int):
             stars = "⭐" * max(1, min(5, int(r.get("stars", 5))))
         except Exception:
             stars = "⭐"
-        uname = f" @{esc(r['username'])}" if r.get("username") else ""
+        uname = review_uname(r)
         lines.append(
             f"\n<b>{n}.</b> {stars} <b>{esc(r.get('name', 'Аноним'))}</b>{uname} "
             f"<i>({esc(r.get('date', ''))})</i>\n"
@@ -2117,6 +2148,181 @@ async def check_sub(callback: CallbackQuery):
         reply_markup=main_kb(uid)
     )
     await callback.answer()
+
+
+# ====================== ПОЖЕРТВОВАНИЯ ======================
+
+def donation_ranking() -> list:
+    """Список доноров по убыванию суммы."""
+    agg = {}
+    for d in data.get("donations", []):
+        uid = d.get("user_id")
+        a = agg.setdefault(uid, {"user_id": uid, "name": "", "username": "", "total": 0, "count": 0})
+        a["total"] += int(d.get("amount", 0))
+        a["count"] += 1
+        a["name"] = d.get("name") or a["name"]
+        a["username"] = d.get("username") or a["username"]
+    return sorted(agg.values(), key=lambda x: -x["total"])
+
+
+def donor_label(a) -> str:
+    # @username пишем без тегов — так он остаётся кликабельным
+    if a.get("username"):
+        return f"@{esc(a['username'])}"
+    return f"<b>{esc(a.get('name') or 'Аноним')}</b>"
+
+
+def donation_top_text(viewer_id: int) -> str:
+    head = f"🏆 <b>Топ пожертвований</b>\n{LINE}\n"
+    ranking = donation_ranking()
+    if not ranking:
+        return head + "Пока никто не пожертвовал. Станьте первым! 💝"
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = []
+    for i, a in enumerate(ranking[:10], 1):
+        lines.append(f"{medals.get(i, f'{i}.')} {donor_label(a)} — <b>{a['total']} ⭐</b>")
+    total = sum(a["total"] for a in ranking)
+    text = head + "\n".join(lines)
+    text += f"\n\n💰 Всего собрано: <b>{total} ⭐</b> · участников: <b>{len(ranking)}</b>"
+    for place, a in enumerate(ranking, 1):
+        if a["user_id"] == viewer_id:
+            text += f"\n👤 Ваше место: <b>#{place}</b> — {a['total']} ⭐"
+            break
+    return text
+
+
+def donate_prompt_kb():
+    b = InlineKeyboardBuilder()
+    b.row(*[InlineKeyboardButton(text=f"{n} ⭐", callback_data=f"don_{n}") for n in (500, 1000, 2500, 5000)])
+    return b.as_markup()
+
+
+def donate_prompt_text() -> str:
+    return (
+        f"💝 <b>Поддержать автора</b>\n{LINE}\n"
+        "Вы можете пожертвовать любую сумму в Telegram Stars ⭐ — это помогает развивать сервис.\n"
+        "Самые щедрые участники попадают в «🏆 Топ донатов» вместе с вашим именем.\n\n"
+        "Введите сумму в ⭐ или выберите вариант ниже:"
+    )
+
+
+async def send_donate_invoice(user, amount: int) -> bool:
+    payload = "d_" + uuid.uuid4().hex[:16]
+    data.setdefault("pending_donates", {})[payload] = {
+        "user_id": user.id, "amount": amount, "time": int(time.time())
+    }
+    save(data)
+    try:
+        await bot.send_invoice(
+            chat_id=user.id,
+            title="Пожертвование",
+            description=f"Поддержка проекта: {amount} ⭐",
+            payload=payload,
+            currency="XTR",
+            prices=[LabeledPrice(label="Пожертвование", amount=amount)],
+            provider_token="",
+        )
+        return True
+    except Exception as e:
+        logger.exception("send_invoice (donate) failed")
+        data["pending_donates"].pop(payload, None)
+        save(data)
+        await bot.send_message(user.id, f"⚠️ Не удалось создать счёт. Попробуйте позже.\n<code>{esc(e)}</code>")
+        return False
+
+
+async def handle_donation_payment(message: Message, pay):
+    user = message.from_user
+    data.setdefault("pending_donates", {}).pop(pay.invoice_payload, None)
+    amount = int(pay.total_amount)
+    data.setdefault("donations", []).append({
+        "id": uuid.uuid4().hex[:8],
+        "user_id": user.id,
+        "name": user.full_name,
+        "username": user.username or "",
+        "amount": amount,
+        "time": int(time.time()),
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M"),
+    })
+    save(data)
+
+    place, mine = None, amount
+    for i, a in enumerate(donation_ranking(), 1):
+        if a["user_id"] == user.id:
+            place, mine = i, a["total"]
+            break
+
+    text = (
+        f"💝 <b>Благодарим за поддержку!</b>\n{LINE}\n"
+        f"Вы пожертвовали: <b>{amount} ⭐</b>\n"
+        f"Ваш общий вклад: <b>{mine} ⭐</b>\n"
+    )
+    if place:
+        text += f"Место в топе: <b>#{place}</b>\n"
+    text += "\nСписок лучших — в разделе «🏆 Топ донатов»."
+    await message.answer(text, reply_markup=main_kb(user.id))
+
+    uname = f"@{esc(user.username)}" if user.username else "нет"
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                aid,
+                f"💝 <b>Новое пожертвование</b>\n{LINE}\n"
+                f"👤 {esc(user.full_name)} ({uname})\n"
+                f"🆔 <code>{user.id}</code>\n"
+                f"⭐ Сумма: <b>{amount}</b>"
+            )
+        except Exception:
+            pass
+
+
+@router.message(F.text == "💝 Пожертвовать")
+async def donate_start(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(DonateFSM.amount)
+    await message.answer(donate_prompt_text(), reply_markup=donate_prompt_kb())
+
+
+@router.callback_query(F.data == "donate_open")
+async def donate_open(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(DonateFSM.amount)
+    await callback.message.answer(donate_prompt_text(), reply_markup=donate_prompt_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^don_\d+$"))
+async def donate_preset(callback: CallbackQuery, state: FSMContext):
+    amount = int(callback.data[4:])
+    if amount < DONATE_MIN:
+        await callback.answer("Недопустимая сумма", show_alert=True)
+        return
+    await state.clear()
+    if await send_donate_invoice(callback.from_user, amount):
+        await callback.message.answer(f"🧾 Счёт на <b>{amount} ⭐</b> создан. Оплатите его выше ⬆️")
+    await callback.answer()
+
+
+@router.message(DonateFSM.amount, F.text)
+async def donate_amount(message: Message, state: FSMContext):
+    try:
+        amount = int(message.text.strip())
+    except Exception:
+        await message.answer("⚠️ Введите целое число, например: 25")
+        return
+    if amount < DONATE_MIN:
+        await message.answer(f"⚠️ Минимальная сумма — {DONATE_MIN} ⭐. Введите ещё раз:")
+        return
+    await state.clear()
+    if await send_donate_invoice(message.from_user, amount):
+        await message.answer(f"🧾 Счёт на <b>{amount} ⭐</b> создан. Оплатите его выше ⬆️")
+
+
+@router.message(F.text == "🏆 Топ донатов")
+async def donate_top(message: Message):
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="💝 Пожертвовать", callback_data="donate_open"))
+    await message.answer(donation_top_text(message.from_user.id), reply_markup=b.as_markup())
 
 
 # ---------- Помощник: узнать ID премиум-эмодзи (только админ) ----------
